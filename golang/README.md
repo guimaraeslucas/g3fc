@@ -6,7 +6,7 @@ This document provides instructions on how to compile and use the Go version of 
 
 ## 1. Prerequisites
 
-- **Go:** Version 1.24.2 or later.
+- **Go:** Version 1.27.5 or later.
 - **Go Modules:** The project uses Go modules to manage dependencies. The required libraries are:
   - `github.com/google/uuid`
   - `github.com/fxamacker/cbor/v2`

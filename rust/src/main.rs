@@ -73,12 +73,19 @@ use pbkdf2::pbkdf2_hmac;
 use reed_solomon_erasure::galois_8::Field as ReedSolomonField;
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write, Seek, SeekFrom, BufReader};
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 use uuid::Uuid;
+
+mod index_update;
+mod operations;
+mod stream_crypto;
+mod stream_fec;
+#[cfg(test)]
+mod tests;
 
 // ===================================================================================
 // 1. DATA STRUCTURES
@@ -288,6 +295,10 @@ mod constants {
     pub const AES_NONCE_SIZE: usize = 12;
     pub const AES_TAG_SIZE: usize = 16;
     pub const DOTNET_EPOCH_TICKS: i64 = 621_355_968_000_000_000;
+    pub const STATUS_NORMAL: u8 = 0;
+    pub const STATUS_HIDDEN: u8 = 1;
+    pub const STATUS_DELETED: u8 = 2;
+    pub const STREAM_COPY_BUF_SIZE: usize = 4 * 1024 * 1024;
 }
 
 // ===================================================================================
@@ -477,6 +488,19 @@ mod writer {
     }
 
     pub fn create_archive(args: &CreateArgs) -> Result<()> {
+        let split_bytes = match &args.split {
+            Some(split_str) => Some(helpers::parse_split_size(split_str)?),
+            None => None,
+        };
+        create_archive_impl(args, split_bytes)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn create_archive_with_split_bytes(args: &CreateArgs, split_bytes: Option<i64>) -> Result<()> {
+        create_archive_impl(args, split_bytes)
+    }
+
+    fn create_archive_impl(args: &CreateArgs, split_bytes: Option<i64>) -> Result<()> {
         let mut files_to_process = Vec::new();
         for path_str in &args.input_paths {
             let path = Path::new(path_str);
@@ -556,8 +580,7 @@ mod writer {
             Some(helpers::derive_key(password, &read_salt, 100_000))
         } else { None };
 
-        if let Some(split_str) = &args.split {
-             let split_size = helpers::parse_split_size(split_str)?;
+        if let Some(split_size) = split_bytes {
              write_split_archive(args, file_index, &data_block_stream, read_key, &read_salt, &write_salt, split_size)?;
         } else {
              write_single_archive(args, file_index, &data_block_stream, read_key, &read_salt, &write_salt)?;
@@ -754,11 +777,20 @@ mod reader {
         let (header, file_index) = read_archive_metadata(archive_path, args.password.as_deref())?;
         
         let mut file_groups: HashMap<Vec<u8>, Vec<FileEntry>> = HashMap::new();
+        let mut deleted_paths: HashSet<String> = HashSet::new();
         for entry in file_index {
+            if entry.status == constants::STATUS_DELETED {
+                deleted_paths.insert(entry.path);
+                continue;
+            }
             let group_id = if !entry.chunk_group_id.is_empty() {
                 entry.chunk_group_id.clone()
             } else { entry.uuid.clone() };
             file_groups.entry(group_id).or_default().push(entry);
+        }
+
+        if !deleted_paths.is_empty() {
+            println!("Skipping {} deleted file(s)/directory(ies).", deleted_paths.len());
         }
         
         println!("Found {} logical file(s) to extract. Starting extraction...", file_groups.len());
@@ -770,6 +802,24 @@ mod reader {
         let mut data_blocks_cache: HashMap<u32, Vec<u8>> = HashMap::new();
         for (_group_id, mut chunks) in file_groups {
             chunks.sort_by_key(|c| c.chunk_index);
+            if chunks[0].entry_type == "directory" {
+                let dest_dir_abs = dest_dir.canonicalize().with_context(|| format!("Could not get absolute path for '{}'", dest_dir.display()))?;
+                let mut final_path_abs = dest_dir_abs.clone();
+                let unsafe_path = chunks[0].path.replace('\\', &std::path::MAIN_SEPARATOR.to_string());
+                for component in Path::new(&unsafe_path).components() {
+                    if let std::path::Component::Normal(part) = component {
+                        final_path_abs.push(part);
+                    }
+                }
+                if !final_path_abs.starts_with(&dest_dir_abs) {
+                    eprintln!("ERROR extracting directory {}: path traversal attempt detected", chunks[0].path);
+                    continue;
+                }
+                if let Err(e) = fs::create_dir_all(&final_path_abs) {
+                    eprintln!("ERROR creating directory {}: {}", chunks[0].path, e);
+                }
+                continue;
+            }
             if let Err(e) = extract_file_from_chunks(archive_path, dest_dir, &chunks, &header, read_key, &mut data_blocks_cache) {
                 eprintln!("ERROR extracting {}: {}", chunks[0].path, e);
             }
@@ -902,22 +952,32 @@ mod commands {
 
         let mut logical_files = HashMap::new();
         for entry in file_index {
+            if !args.show_deleted && entry.status == constants::STATUS_DELETED {
+                continue;
+            }
             logical_files.entry(entry.path.clone()).or_insert(entry);
         }
         
         let mut sorted_files: Vec<_> = logical_files.values().collect();
         sorted_files.sort_by(|a, b| a.path.cmp(&b.path));
 
+        let show_status = args.show_deleted || args.details;
         let mut header_str = format!("{:<60} {:<15} {:<12}", "Path", "Size", "Type");
+        if show_status {
+            header_str.push_str(&format!(" {:<10}", "Status"));
+        }
         if args.details {
             header_str.push_str(&format!(" {:<12} {:<22} {}", "Permissions", "Creation Time", "Checksum"));
         }
         println!("{}", header_str);
-        println!("{}", "-".repeat(120));
+        println!("{}", "-".repeat(132));
 
         for entry in sorted_files {
             let formatted_size = format_size(entry.uncompressed_size, &args.unit);
             let mut line = format!("{:<60} {:<15} {:<12}", entry.path, formatted_size, entry.entry_type);
+            if show_status {
+                line.push_str(&format!(" {:<10}", index_update::format_entry_status(entry.status)));
+            }
             if args.details {
                 let creation_time = helpers::net_ticks_to_datetime(entry.creation_time);
                 let permissions = format_permissions(entry.permissions);
@@ -964,25 +1024,44 @@ mod commands {
         
         let mut logical_files = HashMap::new();
         for entry in file_index {
+            if !args.show_deleted && entry.status == constants::STATUS_DELETED {
+                continue;
+            }
             logical_files.entry(entry.path.clone()).or_insert(entry);
         }
         let files_to_search: Vec<_> = logical_files.values().collect();
 
-        let found_files: Vec<_> = if args.regex {
+        let mut found_files: Vec<_> = if args.regex {
             let re = Regex::new(&args.pattern).with_context(|| "Invalid regex pattern")?;
             files_to_search.into_iter().filter(|e| re.is_match(&e.path)).collect()
         } else {
             files_to_search.into_iter().filter(|e| e.path.to_lowercase().contains(&args.pattern.to_lowercase())).collect()
         };
+        found_files.sort_by(|a, b| a.path.cmp(&b.path));
 
         println!("\nFound {} matching entries for pattern '{}':", found_files.len(), args.pattern);
-        println!("{:<60} {:<15} {:<22}", "Path", "Size", "Creation Time");
-        println!("{}", "-".repeat(100));
+        if args.show_deleted {
+            println!("{:<60} {:<15} {:<10} {:<22}", "Path", "Size", "Status", "Creation Time");
+            println!("{}", "-".repeat(112));
+        } else {
+            println!("{:<60} {:<15} {:<22}", "Path", "Size", "Creation Time");
+            println!("{}", "-".repeat(100));
+        }
 
         for entry in found_files {
             let formatted_size = format_size(entry.uncompressed_size, &args.unit);
             let creation_time = helpers::net_ticks_to_datetime(entry.creation_time);
-            println!("{:<60} {:<15} {:<22}", entry.path, formatted_size, creation_time.format("%Y-%m-%d %H:%M:%S"));
+            if args.show_deleted {
+                println!(
+                    "{:<60} {:<15} {:<10} {:<22}",
+                    entry.path,
+                    formatted_size,
+                    index_update::format_entry_status(entry.status),
+                    creation_time.format("%Y-%m-%d %H:%M:%S")
+                );
+            } else {
+                println!("{:<60} {:<15} {:<22}", entry.path, formatted_size, creation_time.format("%Y-%m-%d %H:%M:%S"));
+            }
         }
         Ok(())
     }
@@ -992,18 +1071,42 @@ mod commands {
         
         let (header, file_index) = reader::read_archive_metadata(&args.archive_path, args.password.as_deref())?;
 
-        let chunks_to_extract: Vec<FileEntry> = file_index
+        let matching: Vec<FileEntry> = file_index
             .into_iter()
             .filter(|entry| entry.path == args.file_in_archive)
             .collect();
 
-        if chunks_to_extract.is_empty() {
+        if matching.is_empty() {
             return Err(anyhow!("File '{}' not found in the archive.", args.file_in_archive));
         }
-        
+
+        let mut chunks_to_extract: Vec<FileEntry> = matching
+            .into_iter()
+            .filter(|entry| entry.status != constants::STATUS_DELETED)
+            .collect();
+
+        if chunks_to_extract.is_empty() {
+            return Err(anyhow!(
+                "File '{}' is marked as deleted in the archive; restore it first with 'restore'.",
+                args.file_in_archive
+            ));
+        }
+
+        chunks_to_extract.sort_by_key(|c| c.chunk_index);
         let first_chunk = &chunks_to_extract[0];
         if first_chunk.entry_type == "directory" {
-            let dir_path = args.output.join(&first_chunk.path);
+            let dest_dir_abs = args.output.canonicalize()
+                .with_context(|| format!("Could not get absolute path for '{}'", args.output.display()))?;
+            let mut dir_path = dest_dir_abs.clone();
+            let unsafe_path = first_chunk.path.replace('\\', &std::path::MAIN_SEPARATOR.to_string());
+            for component in Path::new(&unsafe_path).components() {
+                if let std::path::Component::Normal(part) = component {
+                    dir_path.push(part);
+                }
+            }
+            if !dir_path.starts_with(&dest_dir_abs) {
+                bail!("Path traversal attempt detected. Malicious path: '{}'", first_chunk.path);
+            }
             fs::create_dir_all(&dir_path)?;
             println!("Successfully created directory: {}", dir_path.display());
             return Ok(());
@@ -1090,7 +1193,8 @@ Commands:
 --- Options for 'list' ---
   Usage: list <archive_path> [options]
   -p, --password <password>   Optional. Password for encrypted archives.
-  --details                   Optional. Show detailed info (permissions, timestamp, checksum).
+  --details                   Optional. Show detailed info (status, permissions, timestamp, checksum).
+  --show-deleted              Optional. Include entries marked as deleted.
   --unit <B|KB|MB|GB|TB>      Optional. Unit for file sizes. Default: KB.
 
 --- Options for 'info' ---
@@ -1102,6 +1206,7 @@ Commands:
   Usage: find <archive_path> <pattern> [options]
   -p, --password <password>   Optional. Password for encrypted archives.
   --regex                     Optional. Treat the pattern as a regular expression.
+  --show-deleted              Optional. Include entries marked as deleted.
   --unit <B|KB|MB|GB|TB>      Optional. Unit for file sizes. Default: KB.
   
 --- Options for 'extract-single' ---
@@ -1109,10 +1214,27 @@ Commands:
   -o, --output <dir_path>     Required. Destination directory.
   -p, --password <password>   Optional. Password for encrypted archives.
 
+--- Options for 'delete' ---
+  Usage: delete [options] <archive_path> <paths_in_archive...>
+  -p, --password <password>   Optional. Password for encrypted archives.
+
+--- Options for 'restore' ---
+  Usage: restore [options] <archive_path> [paths_in_archive...]
+  -p, --password <password>   Optional. Password for encrypted archives.
+  --all                       Optional. Restore all deleted entries in the archive.
+
+--- Options for 'purge' ---
+  Usage: purge [options] <archive_path> [paths_in_archive...]
+  -p, --password <password>   Optional. Password for encrypted archives.
+  --compression-level, -cl    Optional. ZSTD level (1-22) when recompressing global blocks. Default: 6.
+
 Examples:
-  g3fc-rust.exe create -o my_archive.g3fc -p mypassword C:\\Users\\user\\Documents
-  g3fc-rust.exe list my_archive.g3fc --details
-  g3fc-rust.exe extract-single my_archive.g3fc \"documents/report.docx\" -o C:\\extracted_files
+  g3fc create -o my_archive.g3fc -p mypassword C:\\Users\\user\\Documents
+  g3fc list my_archive.g3fc --details
+  g3fc delete -p mypassword my_archive.g3fc \"documents/old.docx\"
+  g3fc restore -p mypassword my_archive.g3fc \"documents/old.docx\"
+  g3fc purge -p mypassword my_archive.g3fc
+  g3fc extract-single my_archive.g3fc \"documents/report.docx\" -o C:\\extracted_files
 "
 )]
 struct Cli {
@@ -1126,8 +1248,8 @@ enum Commands {
     #[command(alias = "c", long_about = "Bundles files and folders into a .g3fc archive.")]
     Create(CreateArgs),
     
-    /// Extract all files from a G3FC archive.
-    #[command(alias = "x", long_about = "Extracts the contents of a .g3fc archive to a destination directory.")]
+    /// Extract all non-deleted files from a G3FC archive.
+    #[command(alias = "x", long_about = "Extracts the non-deleted contents of a .g3fc archive to a destination directory.")]
     Extract(ExtractArgs),
 
     /// List files and directories in an archive.
@@ -1145,6 +1267,18 @@ enum Commands {
     /// Extract a single file or directory from an archive.
     #[command(alias = "xs", long_about = "Extracts a single item (file or directory) by its exact path.")]
     ExtractSingle(ExtractSingleArgs),
+
+    /// Mark file(s) or directory(ies) as deleted (status = 2).
+    #[command(aliases = ["del", "rm", "d"], long_about = "Marks matching files or directories as deleted in the File Index without removing data blocks.")]
+    Delete(DeleteArgs),
+
+    /// Restore deleted file(s) or directory(ies) (status = 0).
+    #[command(aliases = ["undelete", "r"], long_about = "Restores deleted files or directories in the File Index.")]
+    Restore(RestoreArgs),
+
+    /// Physically remove deleted (or specified) entries and reclaim space.
+    #[command(aliases = ["compact", "p"], long_about = "Physically removes deleted or specified entries from the archive and reclaims disk space.")]
+    Purge(PurgeArgs),
 }
 
 #[derive(Parser, Debug)]
@@ -1203,9 +1337,13 @@ struct ListArgs {
     #[arg(short, long)]
     password: Option<String>,
 
-    /// [Optional] Show detailed info (permissions, timestamp, checksum).
+    /// [Optional] Show detailed info (status, permissions, timestamp, checksum).
     #[arg(long)]
     details: bool,
+
+    /// [Optional] Include entries marked as deleted.
+    #[arg(long)]
+    show_deleted: bool,
 
     /// [Optional] Unit for file sizes (B, KB, MB, GB, TB). Default: KB.
     #[arg(long, default_value = "KB")]
@@ -1245,6 +1383,10 @@ struct FindArgs {
     #[arg(long)]
     regex: bool,
 
+    /// [Optional] Include entries marked as deleted.
+    #[arg(long)]
+    show_deleted: bool,
+
     /// [Optional] Unit for file sizes (B, KB, MB, GB, TB). Default: KB.
     #[arg(long, default_value = "KB")]
     unit: String,
@@ -1267,6 +1409,57 @@ struct ExtractSingleArgs {
     /// [Optional] The password for an encrypted archive.
     #[arg(short, long)]
     password: Option<String>,
+}
+
+#[derive(Parser, Debug)]
+struct DeleteArgs {
+    /// The .g3fc archive to modify.
+    #[arg(required = true)]
+    archive_path: PathBuf,
+
+    /// One or more file or directory paths within the archive to mark as deleted.
+    #[arg(required = true)]
+    paths: Vec<String>,
+
+    /// [Optional] The password for an encrypted archive.
+    #[arg(short, long)]
+    password: Option<String>,
+}
+
+#[derive(Parser, Debug)]
+struct RestoreArgs {
+    /// The .g3fc archive to modify.
+    #[arg(required = true)]
+    archive_path: PathBuf,
+
+    /// One or more file or directory paths within the archive to restore.
+    paths: Vec<String>,
+
+    /// [Optional] The password for an encrypted archive.
+    #[arg(short, long)]
+    password: Option<String>,
+
+    /// [Optional] Restore all deleted entries in the archive.
+    #[arg(long)]
+    all: bool,
+}
+
+#[derive(Parser, Debug)]
+struct PurgeArgs {
+    /// The .g3fc archive to purge/compact.
+    #[arg(required = true)]
+    archive_path: PathBuf,
+
+    /// Optional paths to purge directly (if omitted, all entries marked deleted are purged).
+    paths: Vec<String>,
+
+    /// [Optional] The password for an encrypted archive.
+    #[arg(short, long)]
+    password: Option<String>,
+
+    /// [Optional] ZSTD compression level (1-22) when recompressing global blocks. Default: 6.
+    #[arg(long = "compression-level", visible_alias = "cl", default_value_t = 6, value_parser = clap::value_parser!(u8).range(1..=22))]
+    compression_level: u8,
 }
 
 
@@ -1303,6 +1496,29 @@ fn main() -> Result<()> {
             fs::create_dir_all(&args.output)
                 .with_context(|| format!("Failed to create output directory '{}'", args.output.display()))?;
             commands::extract_single_file(&args)?
+        }
+        Commands::Delete(args) => {
+            operations::delete_files_in_archive(
+                &args.archive_path,
+                args.password.as_deref(),
+                &args.paths,
+            )?
+        }
+        Commands::Restore(args) => {
+            operations::restore_files_in_archive(
+                &args.archive_path,
+                args.password.as_deref(),
+                &args.paths,
+                args.all,
+            )?
+        }
+        Commands::Purge(args) => {
+            operations::purge_archive(
+                &args.archive_path,
+                args.password.as_deref(),
+                &args.paths,
+                args.compression_level,
+            )?
         }
     }
     

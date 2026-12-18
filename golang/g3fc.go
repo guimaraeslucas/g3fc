@@ -3,9 +3,9 @@
 //
 // @author  Lucas Guimarães - G3Pix <https://github.com/guimaraeslucas/>
 // @license GNU General Public License v2.0
-// @version 1.1.3
+// @version 1.1.4
 //
-// Copyright 2025, Lucas Guimarães - G3Pix Ltda <https://g3pix.com.br>
+// Copyright 2025-2027, Lucas Guimarães - G3Pix Ltda <https://g3pix.com.br>
 //
 // This program is free software; you can redistribute it and/or
 // modify it under the terms of the GNU General Public License
@@ -27,8 +27,6 @@
 // described below, any other implementation based on the G3FC specification MUST
 // independently address these critical security concerns.
 //
-// For example and implementation purposes, the C# code shall always be considered
-// the most up-to-date and secure reference.
 //
 // 1. Path Traversal: A maliciously crafted archive could contain paths intended
 //    to overwrite sensitive system files (e.g., a path traversal attack using ../../..).
@@ -83,7 +81,7 @@ const (
 	HeaderSize       = 331
 	FooterSize       = 40
 	CreatingSystem   = "G3Pix GoLang G3FC Archiver"
-	SoftwareVersion  = "1.1.3"
+	SoftwareVersion  = "1.1.4"
 	MaxFECLibShards  = 255
 	MinFECShards     = 1
 	MaxFECShards     = 254
@@ -239,10 +237,7 @@ func CreateFEC(data []byte, fecLevel byte) ([]byte, error) {
 	if len(data) == 0 || fecLevel == 0 {
 		return []byte{}, nil
 	}
-	parityShardsCount := (int(fecLevel) * (MaxFECLibShards - 1)) / 100
-	if parityShardsCount < MinFECShards {
-		parityShardsCount = MinFECShards
-	}
+	parityShardsCount := max((int(fecLevel)*(MaxFECLibShards-1))/100, MinFECShards)
 	if parityShardsCount > MaxFECShards {
 		parityShardsCount = MaxFECShards
 	}
@@ -636,13 +631,6 @@ func writeDataBlock(baseFilePath string, blockIndex int, data []byte, config Con
 	os.WriteFile(blockPath, data, 0644)
 }
 
-func min(a, b int64) int64 {
-	if a < b {
-		return a
-	}
-	return b
-}
-
 // ===================================================================================
 // 4. G3FC READER
 // ===================================================================================
@@ -697,7 +685,12 @@ func ExtractArchive(archivePath, destDir, password string) error {
 	}
 	fmt.Printf("Found %d file entries. Grouping and starting extraction...\n", len(fileIndex))
 	fileGroups := make(map[string][]FileEntry)
+	deletedPaths := make(map[string]struct{})
 	for _, entry := range fileIndex {
+		if entry.Status == StatusDeleted {
+			deletedPaths[entry.Path] = struct{}{}
+			continue
+		}
 		var groupID string
 		if len(entry.ChunkGroupId) == 16 {
 			groupID = string(entry.ChunkGroupId)
@@ -709,8 +702,27 @@ func ExtractArchive(archivePath, destDir, password string) error {
 		}
 		fileGroups[groupID] = append(fileGroups[groupID], entry)
 	}
+	if len(deletedPaths) > 0 {
+		fmt.Printf("Skipping %d deleted file(s)/directory(ies).\n", len(deletedPaths))
+	}
 	for _, chunks := range fileGroups {
 		sort.Slice(chunks, func(i, j int) bool { return chunks[i].ChunkIndex < chunks[j].ChunkIndex })
+		if chunks[0].Type == "directory" {
+			destDirAbs, absErr := filepath.Abs(destDir)
+			if absErr != nil {
+				fmt.Printf("ERROR extracting directory %s: %v\n", chunks[0].Path, absErr)
+				continue
+			}
+			destPath := filepath.Join(destDirAbs, chunks[0].Path)
+			if !strings.HasPrefix(destPath, destDirAbs+string(os.PathSeparator)) && destPath != destDirAbs {
+				fmt.Printf("ERROR extracting directory %s: path traversal attempt detected\n", chunks[0].Path)
+				continue
+			}
+			if mkErr := os.MkdirAll(destPath, 0755); mkErr != nil {
+				fmt.Printf("ERROR creating directory %s: %v\n", chunks[0].Path, mkErr)
+			}
+			continue
+		}
 		err := extractFileFromChunks(archivePath, destDir, chunks, header, password)
 		if err != nil {
 			fmt.Printf("ERROR extracting %s: %v\n", chunks[0].Path, err)
@@ -826,7 +838,7 @@ func extractFileFromChunks(archivePath, destDir string, chunks []FileEntry, head
 // 5. NEW COMMANDS LOGIC
 // ===================================================================================
 
-func ListFilesInContainer(archivePath, password, sizeUnit string, showDetails bool) error {
+func ListFilesInContainer(archivePath, password, sizeUnit string, showDetails, showDeleted bool) error {
 	fmt.Printf("Listing contents of: %s\n\n", archivePath)
 	fileIndex, _, err := ReadFileIndex(archivePath, password)
 	if err != nil {
@@ -834,6 +846,9 @@ func ListFilesInContainer(archivePath, password, sizeUnit string, showDetails bo
 	}
 	logicalFiles := make(map[string]FileEntry)
 	for _, entry := range fileIndex {
+		if !showDeleted && entry.Status == StatusDeleted {
+			continue
+		}
 		if _, exists := logicalFiles[entry.Path]; !exists {
 			logicalFiles[entry.Path] = entry
 		}
@@ -844,15 +859,21 @@ func ListFilesInContainer(archivePath, password, sizeUnit string, showDetails bo
 	}
 	sort.Strings(paths)
 	header := fmt.Sprintf("%-60s %-15s %-12s", "Path", "Size", "Type")
+	if showDeleted || showDetails {
+		header += fmt.Sprintf(" %-10s", "Status")
+	}
 	if showDetails {
 		header += fmt.Sprintf(" %-12s %-22s %s", "Permissions", "Creation Time", "Checksum")
 	}
 	fmt.Println(header)
-	fmt.Println(strings.Repeat("-", 120))
+	fmt.Println(strings.Repeat("-", 132))
 	for _, path := range paths {
 		entry := logicalFiles[path]
 		formattedSize := formatSize(entry.UncompressedSize, sizeUnit)
 		line := fmt.Sprintf("%-60s %-15s %-12s", entry.Path, formattedSize, entry.Type)
+		if showDeleted || showDetails {
+			line += fmt.Sprintf(" %-10s", formatEntryStatus(entry.Status))
+		}
 		if showDetails {
 			creationTime := NetTicksToTime(entry.CreationTime).Local()
 			permissions := fmt.Sprintf("0o%o", entry.Permissions)
@@ -907,13 +928,16 @@ func ExportInfo(archivePath, password, outputJsonPath string) error {
 	return nil
 }
 
-func FindFilesInContainer(archivePath, password, pattern string, useRegex bool, sizeUnit string) error {
+func FindFilesInContainer(archivePath, password, pattern string, useRegex bool, sizeUnit string, showDeleted bool) error {
 	fileIndex, _, err := ReadFileIndex(archivePath, password)
 	if err != nil {
 		return fmt.Errorf("error finding files: %w", err)
 	}
 	logicalFiles := make(map[string]FileEntry)
 	for _, entry := range fileIndex {
+		if !showDeleted && entry.Status == StatusDeleted {
+			continue
+		}
 		if _, exists := logicalFiles[entry.Path]; !exists {
 			logicalFiles[entry.Path] = entry
 		}
@@ -936,13 +960,23 @@ func FindFilesInContainer(archivePath, password, pattern string, useRegex bool, 
 			}
 		}
 	}
+	sort.Slice(foundFiles, func(i, j int) bool { return foundFiles[i].Path < foundFiles[j].Path })
 	fmt.Printf("\nFound %d matching entries for pattern '%s':\n", len(foundFiles), pattern)
-	fmt.Printf("%-60s %-15s %-22s\n", "Path", "Size", "Creation Time")
-	fmt.Println(strings.Repeat("-", 100))
+	if showDeleted {
+		fmt.Printf("%-60s %-15s %-10s %-22s\n", "Path", "Size", "Status", "Creation Time")
+		fmt.Println(strings.Repeat("-", 112))
+	} else {
+		fmt.Printf("%-60s %-15s %-22s\n", "Path", "Size", "Creation Time")
+		fmt.Println(strings.Repeat("-", 100))
+	}
 	for _, entry := range foundFiles {
 		formattedSize := formatSize(entry.UncompressedSize, sizeUnit)
 		creationTime := NetTicksToTime(entry.CreationTime).Local()
-		fmt.Printf("%-60s %-15s %-22s\n", entry.Path, formattedSize, creationTime.Format("2006-01-02 15:04:05"))
+		if showDeleted {
+			fmt.Printf("%-60s %-15s %-10s %-22s\n", entry.Path, formattedSize, formatEntryStatus(entry.Status), creationTime.Format("2006-01-02 15:04:05"))
+		} else {
+			fmt.Printf("%-60s %-15s %-22s\n", entry.Path, formattedSize, creationTime.Format("2006-01-02 15:04:05"))
+		}
 	}
 	return nil
 }
@@ -953,17 +987,32 @@ func ExtractSingleFile(archivePath, password, filePathInArchive, destinationDir 
 	if err != nil {
 		return fmt.Errorf("error extracting single file: %w", err)
 	}
+	var matching []FileEntry
 	var chunksToExtract []FileEntry
 	for _, entry := range fileIndex {
 		if entry.Path == filePathInArchive {
-			chunksToExtract = append(chunksToExtract, entry)
+			matching = append(matching, entry)
+			if entry.Status != StatusDeleted {
+				chunksToExtract = append(chunksToExtract, entry)
+			}
 		}
 	}
-	if len(chunksToExtract) == 0 {
+	if len(matching) == 0 {
 		return fmt.Errorf("file '%s' not found in the archive", filePathInArchive)
 	}
+	if len(chunksToExtract) == 0 {
+		return fmt.Errorf("file '%s' is marked as deleted in the archive; restore it first with 'restore'", filePathInArchive)
+	}
+	sort.Slice(chunksToExtract, func(i, j int) bool { return chunksToExtract[i].ChunkIndex < chunksToExtract[j].ChunkIndex })
 	if chunksToExtract[0].Type == "directory" {
-		destPath := filepath.Join(destinationDir, chunksToExtract[0].Path)
+		destDirAbs, err := filepath.Abs(destinationDir)
+		if err != nil {
+			return fmt.Errorf("could not determine absolute destination path: %w", err)
+		}
+		destPath := filepath.Join(destDirAbs, chunksToExtract[0].Path)
+		if !strings.HasPrefix(destPath, destDirAbs+string(os.PathSeparator)) && destPath != destDirAbs {
+			return fmt.Errorf("path traversal attempt detected: '%s' tries to escape the destination directory", chunksToExtract[0].Path)
+		}
 		if err := os.MkdirAll(destPath, 0755); err != nil {
 			return fmt.Errorf("failed to create directory %s: %w", destPath, err)
 		}
@@ -1002,12 +1051,15 @@ func showHelp() {
 	fmt.Printf("G3FC Archiver Tool - Go Version %s\n", SoftwareVersion)
 	fmt.Printf("Usage: %s <command> [options] [arguments...]\n", filepath.Base(os.Args[0]))
 	fmt.Println("\nCommands:")
-	fmt.Println("  create, c         Create a new G3FC archive.")
-	fmt.Println("  extract, x        Extract all files from a G3FC archive.")
-	fmt.Println("  list, l           List files and directories in an archive.")
-	fmt.Println("  find, f           Find a file within an archive by name or regex.")
-	fmt.Println("  info, i           Export the archive's file metadata to a JSON file.")
+	fmt.Println("  create, c          Create a new G3FC archive.")
+	fmt.Println("  extract, x         Extract all non-deleted files from a G3FC archive.")
+	fmt.Println("  list, l            List files and directories in an archive.")
+	fmt.Println("  find, f            Find a file within an archive by name or regex.")
+	fmt.Println("  info, i            Export the archive's file metadata to a JSON file.")
 	fmt.Println("  extract-single, xs Extract a single file or directory from an archive.")
+	fmt.Println("  delete, del, rm, d Mark file(s) or directory(ies) as deleted (status=2).")
+	fmt.Println("  restore, undelete, r Restore deleted file(s) or directory(ies) (status=0).")
+	fmt.Println("  purge, compact, p  Physically remove deleted (or specified) entries and reclaim space.")
 
 	fmt.Println("\n--- Options for 'create' ---")
 	fmt.Println("  Usage: create [options] <input_paths...>")
@@ -1026,7 +1078,8 @@ func showHelp() {
 	fmt.Println("\n--- Options for 'list' ---")
 	fmt.Println("  Usage: list [options] <archive_path>")
 	fmt.Println("  -p, --password <password>   Optional. Password for encrypted archives.")
-	fmt.Println("  --details                   Optional. Show detailed info (permissions, timestamp, checksum).")
+	fmt.Println("  --details                   Optional. Show detailed info (status, permissions, timestamp, checksum).")
+	fmt.Println("  --show-deleted              Optional. Include entries marked as deleted.")
 	fmt.Println("  --unit <B|KB|MB|GB|TB>      Optional. Unit for file sizes. Default: KB.")
 
 	fmt.Println("\n--- Options for 'info' ---")
@@ -1038,6 +1091,7 @@ func showHelp() {
 	fmt.Println("  Usage: find [options] <archive_path> <pattern>")
 	fmt.Println("  -p, --password <password>   Optional. Password for encrypted archives.")
 	fmt.Println("  --regex                     Optional. Treat the pattern as a regular expression.")
+	fmt.Println("  --show-deleted              Optional. Include entries marked as deleted.")
 	fmt.Println("  --unit <B|KB|MB|GB|TB>      Optional. Unit for file sizes. Default: KB.")
 
 	fmt.Println("\n--- Options for 'extract-single' ---")
@@ -1045,9 +1099,26 @@ func showHelp() {
 	fmt.Println("  -o, --output <dir_path>     Required. Destination directory.")
 	fmt.Println("  -p, --password <password>   Optional. Password for encrypted archives.")
 
+	fmt.Println("\n--- Options for 'delete' ---")
+	fmt.Println("  Usage: delete [options] <archive_path> <paths_in_archive...>")
+	fmt.Println("  -p, --password <password>   Optional. Password for encrypted archives.")
+
+	fmt.Println("\n--- Options for 'restore' ---")
+	fmt.Println("  Usage: restore [options] <archive_path> [paths_in_archive...]")
+	fmt.Println("  -p, --password <password>   Optional. Password for encrypted archives.")
+	fmt.Println("  --all                       Optional. Restore all deleted entries in the archive.")
+
+	fmt.Println("\n--- Options for 'purge' ---")
+	fmt.Println("  Usage: purge [options] <archive_path> [paths_in_archive...]")
+	fmt.Println("  -p, --password <password>   Optional. Password for encrypted archives.")
+	fmt.Println("  -cl <level>                 Optional. ZSTD level (1-22) when recompressing global blocks. Default: 6.")
+
 	fmt.Println("\nExamples:")
 	fmt.Printf("  %s create -o my_archive.g3fc -p mypassword C:\\Users\\user\\Documents\n", filepath.Base(os.Args[0]))
-	fmt.Printf("  %s list -p mypassword my_archive.g3fc --details\n", filepath.Base(os.Args[0]))
+	fmt.Printf("  %s list -p mypassword --details my_archive.g3fc\n", filepath.Base(os.Args[0]))
+	fmt.Printf("  %s delete -p mypassword my_archive.g3fc \"docs/old.txt\"\n", filepath.Base(os.Args[0]))
+	fmt.Printf("  %s restore -p mypassword my_archive.g3fc \"docs/old.txt\"\n", filepath.Base(os.Args[0]))
+	fmt.Printf("  %s purge -p mypassword my_archive.g3fc\n", filepath.Base(os.Args[0]))
 	fmt.Printf("  %s find -p mypassword my_archive.g3fc \"\\.txt$\" --regex\n", filepath.Base(os.Args[0]))
 	fmt.Printf("  %s extract-single -o C:\\extracted -p mypassword my_archive.g3fc \"docs/report.docx\"\n", filepath.Base(os.Args[0]))
 }
@@ -1127,13 +1198,14 @@ func main() {
 		cmd := flag.NewFlagSet("list", flag.ExitOnError)
 		password := cmd.String("p", "", "Optional. Password.")
 		details := cmd.Bool("details", false, "Optional. Show detailed info.")
+		showDeleted := cmd.Bool("show-deleted", false, "Optional. Show entries marked as deleted.")
 		unit := cmd.String("unit", "KB", "Optional. Unit for file sizes (B, KB, MB, GB, TB).")
 		cmd.Parse(args)
 		if cmd.NArg() == 0 {
 			fmt.Fprintln(os.Stderr, "Error: Archive path is required.")
 			return
 		}
-		err := ListFilesInContainer(cmd.Arg(0), *password, *unit, *details)
+		err := ListFilesInContainer(cmd.Arg(0), *password, *unit, *details, *showDeleted)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "\nAn unexpected error occurred: %v\n", err)
 			os.Exit(1)
@@ -1162,13 +1234,14 @@ func main() {
 		cmd := flag.NewFlagSet("find", flag.ExitOnError)
 		password := cmd.String("p", "", "Optional. Password.")
 		useRegex := cmd.Bool("regex", false, "Optional. Treat pattern as regex.")
+		showDeleted := cmd.Bool("show-deleted", false, "Optional. Include entries marked as deleted.")
 		unit := cmd.String("unit", "KB", "Optional. Unit for file sizes.")
 		cmd.Parse(args)
 		if cmd.NArg() < 2 {
 			fmt.Fprintln(os.Stderr, "Error: Archive path and search pattern are required.")
 			return
 		}
-		err := FindFilesInContainer(cmd.Arg(0), *password, cmd.Arg(1), *useRegex, *unit)
+		err := FindFilesInContainer(cmd.Arg(0), *password, cmd.Arg(1), *useRegex, *unit, *showDeleted)
 		if err != nil {
 			fmt.Fprintf(os.Stderr, "\nAn unexpected error occurred: %v\n", err)
 			os.Exit(1)
@@ -1189,6 +1262,47 @@ func main() {
 		}
 		err := ExtractSingleFile(cmd.Arg(0), *password, cmd.Arg(1), *output)
 		if err != nil {
+			fmt.Fprintf(os.Stderr, "\nAn unexpected error occurred: %v\n", err)
+			os.Exit(1)
+		}
+
+	case "delete", "del", "rm", "d":
+		cmd := flag.NewFlagSet("delete", flag.ExitOnError)
+		password := cmd.String("p", "", "Optional. Password for encrypted archives.")
+		cmd.Parse(args)
+		if cmd.NArg() < 2 {
+			fmt.Fprintln(os.Stderr, "Error: Archive path and at least one file or directory path in the archive are required.")
+			os.Exit(1)
+		}
+		if err := DeleteFilesInArchive(cmd.Arg(0), *password, cmd.Args()[1:]); err != nil {
+			fmt.Fprintf(os.Stderr, "\nAn unexpected error occurred: %v\n", err)
+			os.Exit(1)
+		}
+
+	case "restore", "undelete", "r":
+		cmd := flag.NewFlagSet("restore", flag.ExitOnError)
+		password := cmd.String("p", "", "Optional. Password for encrypted archives.")
+		restoreAll := cmd.Bool("all", false, "Optional. Restore all deleted entries.")
+		cmd.Parse(args)
+		if cmd.NArg() < 1 || (!*restoreAll && cmd.NArg() < 2) {
+			fmt.Fprintln(os.Stderr, "Error: Archive path and either --all or at least one path in the archive are required.")
+			os.Exit(1)
+		}
+		if err := RestoreFilesInArchive(cmd.Arg(0), *password, cmd.Args()[1:], *restoreAll); err != nil {
+			fmt.Fprintf(os.Stderr, "\nAn unexpected error occurred: %v\n", err)
+			os.Exit(1)
+		}
+
+	case "purge", "compact", "p":
+		cmd := flag.NewFlagSet("purge", flag.ExitOnError)
+		password := cmd.String("p", "", "Optional. Password for encrypted archives.")
+		compLevel := cmd.Int("cl", 6, "Optional. ZSTD compression level (1-22) when recompressing global blocks.")
+		cmd.Parse(args)
+		if cmd.NArg() < 1 {
+			fmt.Fprintln(os.Stderr, "Error: Archive path is required.")
+			os.Exit(1)
+		}
+		if err := PurgeArchive(cmd.Arg(0), *password, cmd.Args()[1:], *compLevel); err != nil {
 			fmt.Fprintf(os.Stderr, "\nAn unexpected error occurred: %v\n", err)
 			os.Exit(1)
 		}
