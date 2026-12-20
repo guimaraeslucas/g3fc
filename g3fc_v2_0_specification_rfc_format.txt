@@ -1,0 +1,656 @@
+Independent Submission                                      L. Guimaraes
+                                                                   G3Pix
+Intended status: Informational                          17 December 2026
+
+
+           G3FC (G3 File Container) File Format Specification
+                              g3fc-spec-02
+
+Abstract
+
+   This document specifies the G3FC (G3 File Container) binary file
+   format, version 2.0.  G3FC stores multiple files and directories in
+   a single container or in split volume files.  Version 2.0 replaces
+   legacy cryptographic primitives with memory-hard key derivation
+   (Argon2id), domain-separated subkey derivation (HKDF-SHA256), and
+   chunked Authenticated Encryption with Associated Data (AEAD).  This
+   version also moves the File Index to the end of the archive for
+   fast append operations and defines an interoperable Reed-Solomon
+   Forward Error Correction (FEC) scheme.
+
+License
+
+   The reference implementations of the G3FC Archiver Tool are licensed
+   under the GNU General Public License v2.0.  Anyone MAY freely
+   distribute and use this specification document for software
+   implementation.
+
+Status of This Memo
+
+   This document is the final technical specification for G3FC
+   version 2.0.  It obsoletes G3FC version 1.0 (g3fc-spec-00).
+
+Copyright Notice
+
+   Copyright (c) 2026 G3Pix - Lucas Guimaraes.  All rights reserved.
+   https://g3pix.com.br/g3fc/
+   https://github.com/guimaraeslucas/g3fc/
+
+
+Table of Contents
+
+   1.  Introduction  . . . . . . . . . . . . . . . . . . . . . . . .   2
+     1.1.  Requirements Language and Style . . . . . . . . . . . . .   2
+     1.2.  General Concepts  . . . . . . . . . . . . . . . . . . . .   3
+   2.  Overall File Structure  . . . . . . . . . . . . . . . . . . .   3
+   3.  Main Header . . . . . . . . . . . . . . . . . . . . . . . . .   4
+   4.  Chunked Data Blocks . . . . . . . . . . . . . . . . . . . . .   6
+     4.1.  Chunk Structure . . . . . . . . . . . . . . . . . . . . .   7
+   5.  File Index  . . . . . . . . . . . . . . . . . . . . . . . . .   7
+     5.1.  File Entry Object (CBOR Map)  . . . . . . . . . . . . . .   8
+   6.  Compression . . . . . . . . . . . . . . . . . . . . . . . . .   9
+   7.  Data Integrity and Interoperable FEC  . . . . . . . . . . . .  10
+     7.1.  Cryptographic Hashing (BLAKE3)  . . . . . . . . . . . . .  10
+     7.2.  Reed-Solomon FEC Specification  . . . . . . . . . . . . .  10
+     7.3.  Data FEC and Metadata FEC Scope . . . . . . . . . . . . .  11
+   8.  Security and Cryptography . . . . . . . . . . . . . . . . . .  11
+     8.1.  Key Derivation (Argon2id) . . . . . . . . . . . . . . . .  11
+     8.2.  Subkey Derivation (HKDF-SHA256) . . . . . . . . . . . . .  12
+     8.3.  AEAD Encryption and Nonce Construction  . . . . . . . . .  12
+     8.4.  Additional Authenticated Data (AAD) . . . . . . . . . . .  13
+   9.  Footer  . . . . . . . . . . . . . . . . . . . . . . . . . . .  13
+   10. File Operations . . . . . . . . . . . . . . . . . . . . . . .  14
+   11. IANA Considerations . . . . . . . . . . . . . . . . . . . . .  15
+   12. Security Considerations . . . . . . . . . . . . . . . . . . .  16
+   13. References  . . . . . . . . . . . . . . . . . . . . . . . . .  17
+     13.1.  Normative References . . . . . . . . . . . . . . . . . .  17
+     13.2.  Informative References . . . . . . . . . . . . . . . . .  18
+   Author's Address  . . . . . . . . . . . . . . . . . . . . . . . .  18
+
+
+1.  Introduction
+
+   The G3FC (G3 File Container) version 2.0 format stores files and
+   directories in a secure, resilient binary container.  It protects
+   data against offline brute-force attacks performed by GPUs, ASICs,
+   and automated AI systems.  It also supports random-access file
+   extraction, fast append operations, and cross-platform error
+   recovery.
+
+   Software developers MUST follow this specification to build
+   compatible G3FC v2.0 encoders and decoders.
+
+1.1.  Requirements Language and Style
+
+   The key words "MUST", "MUST NOT", "REQUIRED", "SHALL", "SHALL NOT",
+   "SHOULD", "SHOULD NOT", "RECOMMENDED", "NOT RECOMMENDED", "MAY", and
+   "OPTIONAL" in this document are to be interpreted as described in
+   BCP 14 [RFC2119] [RFC8174] when, and only when, they appear in all
+   capitals, as shown here.
+
+1.2.  General Concepts
+
+   Byte Order (Endianness):
+      Implementations SHALL store all multi-byte integers (uint16_t,
+      uint32_t, uint64_t, int64_t) in Little Endian byte order.
+
+   Text Encoding:
+      Implementations SHALL encode all text strings in UTF-8.  Writers
+      SHALL pad fixed-size text fields with null bytes (0x00).
+
+   Timestamps:
+      Implementations SHALL store timestamps as 64-bit signed integers
+      (int64_t).  Each value represents the count of 100-nanosecond
+      intervals since 00:00:00 UTC on January 1, 0001 (Gregorian).
+
+
+2.  Overall File Structure
+
+   A G3FC v2.0 archive consists of one main container file (.g3fc) and
+   zero or more split data volume files (.g3fc0, .g3fc1, ...).
+
+   Version 2.0 places the File Index at the end of the archive.  This
+   layout lets writers append new files without moving existing file
+   data.
+
+   A non-split .g3fc file SHALL contain these sequential sections:
+
+   1.  *Main Header:* A fixed 256-byte block at byte offset 0.
+
+   2.  *Chunked File Data Block:* Sequential, independently compressed
+       and encrypted data chunks.
+
+   3.  *Data FEC Block (Optional):* Reed-Solomon parity shards for the
+       Chunked File Data Block.
+
+   4.  *File Index:* The CBOR catalog of all entries, compressed and
+       encrypted.
+
+   5.  *Metadata FEC Block (Optional):* Reed-Solomon parity shards
+       calculated over the Main Header and the ENCRYPTED File Index.
+
+   6.  *Footer:* A fixed 80-byte block at the exact end of the file.
+
+   In a split archive, the .g3fc file SHALL contain the Main Header,
+   the File Index, the Metadata FEC Block, and the Footer.  Writers
+   SHALL store the Chunked File Data Blocks in separate volume files
+   named <archive>.g3fc0, <archive>.g3fc1, and so on.  When Data FEC
+   is active in a split archive, writers SHALL store parity volumes in
+   files named <archive>.g3fc.fec0, <archive>.g3fc.fec1, and so on.
+
+
+3.  Main Header
+
+   The Main Header is a fixed 256-byte block at byte offset 0 of the
+   .g3fc file.  Writers MUST NOT compress or encrypt the Main Header.
+   Writers SHALL pack all fields sequentially with 1-byte alignment.
+
+   +======+====+==========+========================+==================+
+   |Offset|Size| Data     | Field Name             | Description      |
+   |(B)   |(B) | Type     |                        |                  |
+   +======+====+==========+========================+==================+
+   |0     |4   | char[4]  | magic_number           | MUST be ASCII    |
+   |      |    |          |                        | "G3FC".          |
+   +------+----+----------+------------------------+------------------+
+   |4     |2   | uint16_t | format_version_major   | SHALL be 2.      |
+   +------+----+----------+------------------------+------------------+
+   |6     |2   | uint16_t | format_version_minor   | SHALL be 0.      |
+   +------+----+----------+------------------------+------------------+
+   |8     |16  | byte[16] | container_uuid         | Random UUIDv4    |
+   |      |    |          |                        | identifying this |
+   |      |    |          |                        | container.       |
+   +------+----+----------+------------------------+------------------+
+   |24    |8   | int64_t  | creation_timestamp     | Creation time.   |
+   +------+----+----------+------------------------+------------------+
+   |32    |8   | int64_t  | modification_timestamp | Last edit time.  |
+   +------+----+----------+------------------------+------------------+
+   |40    |4   | uint32_t | edit_version           | Starts at 1.     |
+   |      |    |          |                        | MUST increment   |
+   |      |    |          |                        | on every edit.   |
+   +------+----+----------+------------------------+------------------+
+   |44    |32  | char[32] | creating_system        | Software name,   |
+   |      |    |          |                        | UTF-8, padded.   |
+   +------+----+----------+------------------------+------------------+
+   |76    |32  | char[32] | software_version       | Software version |
+   |      |    |          |                        | UTF-8, padded.   |
+   +------+----+----------+------------------------+------------------+
+   |108   |4   | uint32_t | chunk_size             | Plaintext chunk  |
+   |      |    |          |                        | size in bytes.   |
+   |      |    |          |                        | Default: 4 MiB.  |
+   +------+----+----------+------------------------+------------------+
+   |112   |1   | uint8_t  | compression_algo       | 0: None,         |
+   |      |    |          |                        | 1: Zstandard.    |
+   +------+----+----------+------------------------+------------------+
+   |113   |1   | uint8_t  | encryption_algo        | 0: None,         |
+   |      |    |          |                        | 1: AES-256-GCM,  |
+   |      |    |          |                        | 2: ChaCha20-P1305|
+   +------+----+----------+------------------------+------------------+
+   |114   |1   | uint8_t  | kdf_algo               | 0: None,         |
+   |      |    |          |                        | 1: Argon2id.     |
+   +------+----+----------+------------------------+------------------+
+   |115   |1   | uint8_t  | fec_scheme             | 0: None,         |
+   |      |    |          |                        | 1: RS GF(2^8)    |
+   |      |    |          |                        |    Cauchy.       |
+   +------+----+----------+------------------------+------------------+
+   |116   |32  | byte[32] | kdf_salt               | 256-bit random   |
+   |      |    |          |                        | salt for KDF.    |
+   |      |    |          |                        | Zero if unused.  |
+   +------+----+----------+------------------------+------------------+
+   |148   |4   | uint32_t | kdf_memory_kib         | Argon2id memory  |
+   |      |    |          |                        | in KiB (>=65536).|
+   +------+----+----------+------------------------+------------------+
+   |152   |4   | uint32_t | kdf_iterations         | Argon2id time    |
+   |      |    |          |                        | cost t (>=3).    |
+   +------+----+----------+------------------------+------------------+
+   |156   |4   | uint32_t | kdf_parallelism        | Argon2id lanes   |
+   |      |    |          |                        | p (>=1).         |
+   +------+----+----------+------------------------+------------------+
+   |160   |1   | uint8_t  | fec_data_shards        | RS data shards k |
+   |      |    |          |                        | (1 to 254).      |
+   +------+----+----------+------------------------+------------------+
+   |161   |1   | uint8_t  | fec_parity_shards      | RS parity shards |
+   |      |    |          |                        | m (1 to 254).    |
+   +------+----+----------+------------------------+------------------+
+   |162   |2   | uint16_t | flags                  | Bit 0: Split     |
+   |      |    |          |                        | archive (1=Yes). |
+   |      |    |          |                        | Bits 1-15: 0.    |
+   +------+----+----------+------------------------+------------------+
+   |164   |8   | uint64_t | data_fec_offset        | Offset to Data   |
+   |      |    |          |                        | FEC (0 if split).|
+   +------+----+----------+------------------------+------------------+
+   |172   |8   | uint64_t | data_fec_length        | Length of Data   |
+   |      |    |          |                        | FEC (0 if split).|
+   +------+----+----------+------------------------+------------------+
+   |180   |32  | byte[32] | header_hash            | BLAKE3-256 hash  |
+   |      |    |          |                        | of bytes 0..179. |
+   +------+----+----------+------------------------+------------------+
+   |212   |44  | byte[44] | reserved               | MUST be 0x00.    |
+   +------+----+----------+------------------------+------------------+
+
+                                 Table 1
+
+   Writers MUST set `chunk_size` to a value between 65536 (64 KiB) and
+   67108864 (64 MiB).  Readers MUST reject archives with a `chunk_size`
+   outside this range.  Readers MUST verify `header_hash` before
+   parsing any other section of the file.
+
+
+4.  Chunked Data Blocks
+
+   Writers SHALL divide file data into sequential plaintext chunks of
+   size `chunk_size` (the final chunk of a file MAY be smaller).  This
+   design eliminates the 64 GiB AES-GCM ciphertext limit and enables
+   O(1) random-access extraction of individual files.
+
+   Writers SHALL compress each chunk independently (if
+   `compression_algo` > 0) before encryption.  Writers SHALL then
+   encrypt each chunk independently (if `encryption_algo` > 0) using
+   its own unique nonce and AAD (Section 8).
+
+4.1.  Chunk Structure
+
+   Each stored chunk in the File Data Block SHALL follow this exact
+   binary layout:
+
+   +======+========+==========+===================+===================+
+   |Offset| Size   | Type     | Field Name        | Description       |
+   +======+========+==========+===================+===================+
+   |0     | 4      | uint32_t | stored_length     | Byte length of    |
+   |      |        |          |                   | payload + tag.    |
+   +------+--------+----------+-------------------+-------------------+
+   |4     | 4      | uint32_t | uncompressed_len  | Plaintext length  |
+   |      |        |          |                   | of this chunk.    |
+   +------+--------+----------+-------------------+-------------------+
+   |8     | 12     | byte[12] | nonce             | Unique 96-bit     |
+   |      |        |          |                   | AEAD nonce.       |
+   |      |        |          |                   | Zero if unenc.    |
+   +------+--------+----------+-------------------+-------------------+
+   |20    | 16     | byte[16] | auth_tag          | 128-bit AEAD tag. |
+   |      |        |          |                   | Zero if unenc.    |
+   +------+--------+----------+-------------------+-------------------+
+   |36    | N      | byte[N]  | payload           | Compressed and/or |
+   |      |        |          |                   | encrypted data.   |
+   +------+--------+----------+-------------------+-------------------+
+
+                                 Table 2
+
+   Readers MUST verify `uncompressed_len <= chunk_size` before
+   allocating decompression buffers.  This check prevents memory
+   exhaustion attacks.
+
+
+5.  File Index
+
+   The File Index stores metadata for all archived files and
+   directories.  Writers SHALL serialize the File Index as a CBOR array
+   [RFC8949].  Each array element SHALL be a CBOR map representing one
+   entry.
+
+   Writers SHALL compress the serialized CBOR stream using Zstandard
+   [RFC8878] when `compression_algo` is 1.  When `encryption_algo` > 0,
+   writers MUST encrypt the compressed File Index using the derived
+   `index_key` (Section 8.2) and the File Index AAD (Section 8.4).  The
+   encrypted File Index uses the exact payload prefix:
+   `Nonce (12 bytes) || Auth Tag (16 bytes) || Ciphertext`.
+
+5.1.  File Entry Object (CBOR Map)
+
+   Each CBOR map SHALL contain the following keys:
+
+   +===================+==========+===================================+
+   | Key (string)      | CBOR Type| Description                       |
+   +===================+==========+===================================+
+   | path              | text     | POSIX path using forward slashes. |
+   |                   |          | MUST NOT start with "/" or "..".  |
+   +-------------------+----------+-----------------------------------+
+   | type              | text     | "file", "directory", or "symlink".|
+   +-------------------+----------+-----------------------------------+
+   | uuid              | bytes(16)| Unique 16-byte entry UUIDv4.      |
+   +-------------------+----------+-----------------------------------+
+   | creation_time     | int64    | Creation timestamp.               |
+   +-------------------+----------+-----------------------------------+
+   | modification_time | int64    | Modification timestamp.           |
+   +-------------------+----------+-----------------------------------+
+   | permissions       | uint16   | POSIX mode bits (e.g., 0o755).    |
+   +-------------------+----------+-----------------------------------+
+   | uid               | uint32   | (Optional) POSIX owner user ID.   |
+   +-------------------+----------+-----------------------------------+
+   | gid               | uint32   | (Optional) POSIX owner group ID.  |
+   +-------------------+----------+-----------------------------------+
+   | symlink_target    | text     | (Symlinks only) Target path.      |
+   +-------------------+----------+-----------------------------------+
+   | status            | uint8    | 0: Normal, 1: Hidden, 2: Deleted. |
+   +-------------------+----------+-----------------------------------+
+   | uncompressed_size | uint64   | (Files only) Total original bytes.|
+   +-------------------+----------+-----------------------------------+
+   | blake3_hash       | bytes(32)| (Files only) BLAKE3-256 hash of   |
+   |                   |          | the complete uncompressed file.   |
+   +-------------------+----------+-----------------------------------+
+   | chunks            | array    | (Files only) Array of chunk       |
+   |                   |          | descriptors: [volume_idx, offset, |
+   |                   |          | stored_size, chunk_seq_id].       |
+   +-------------------+----------+-----------------------------------+
+
+                                 Table 3
+
+
+6.  Compression
+
+   G3FC v2.0 uses Zstandard [RFC8878] as its standard compression
+   algorithm (`compression_algo = 1`).
+
+   Writers MUST apply compression BEFORE encryption.  Never compress
+   encrypted data.  If a compressed chunk is larger than or equal to
+   its uncompressed input, the writer SHOULD store the chunk
+   uncompressed and set an internal flag or rely on Zstandard raw
+   block frames.
+
+
+7.  Data Integrity and Interoperable FEC
+
+7.1.  Cryptographic Hashing (BLAKE3)
+
+   G3FC v2.0 replaces CRC-32 with BLAKE3 (256-bit output) for all
+   integrity checks.  Writers SHALL compute BLAKE3-256 hashes for:
+
+   *  The Main Header (bytes 0 to 179).
+   *  The Footer (bytes -80 to -37).
+   *  Every uncompressed file stored in the File Index.
+
+7.2.  Reed-Solomon FEC Specification
+
+   To guarantee interoperability across all implementations (C#, Python,
+   Go, Rust, C++), G3FC v2.0 defines exact Reed-Solomon parameters when
+   `fec_scheme = 1`:
+
+   *  *Galois Field:* GF(2^8) with primitive polynomial
+      `x^8 + x^4 + x^3 + x^2 + 1` (hexadecimal `0x11D`).
+   *  *Encoding Matrix:* Systematic Cauchy matrix over GF(2^8).
+   *  *Shard Counts:* `k = fec_data_shards` and `m = fec_parity_shards`
+      from the Main Header.  Writers MUST ensure `k >= 1`, `m >= 1`,
+      and `k + m <= 255`.
+   *  *Block Processing:* Writers SHALL divide the protected byte
+      stream into stripes.  Each stripe consists of `k` equal-sized
+      data shards of length `S` bytes (default `S = 65536` bytes,
+      zero-padded at the final stripe).  The encoder produces `m`
+      parity shards of length `S` bytes per stripe.
+
+   Each FEC Block SHALL begin with a 16-byte FEC Header:
+
+   +======+====+==========+==================+========================+
+   |Offset|Size| Type     | Field Name       | Description            |
+   +======+====+==========+==================+========================+
+   |0     |4   | char[4]  | fec_magic        | MUST be ASCII "G3RS".  |
+   +------+----+----------+------------------+------------------------+
+   |4     |4   | uint32_t | shard_size       | Length S of each shard.|
+   +------+----+----------+------------------+------------------------+
+   |8     |8   | uint64_t | protected_length | Original byte length   |
+   |      |    |          |                  | before padding.        |
+   +------+----+----------+------------------+------------------------+
+
+                                 Table 4
+
+7.3.  Data FEC and Metadata FEC Scope
+
+   *  *Data FEC Block:* Writers SHALL compute Data FEC over the raw
+      stored bytes of the Chunked File Data Block (AFTER compression
+      and encryption).  For split archives, writers SHALL compute Data
+      FEC across volume files and store parity in `.g3fc.fec<n>` files.
+
+   *  *Metadata FEC Block:* Writers SHALL compute Metadata FEC over the
+      concatenation of the Main Header (256 bytes) and the ENCRYPTED
+      File Index bytes.  Writers MUST NEVER compute Metadata FEC over
+      the plaintext or uncompressed File Index.  This rule eliminates
+      metadata leakage through parity shards.
+
+
+8.  Security and Cryptography
+
+8.1.  Key Derivation (Argon2id)
+
+   When `encryption_algo > 0`, implementations MUST set `kdf_algo = 1`
+   (Argon2id [RFC9106]).  Argon2id is memory-hard and resists GPU,
+   ASIC, and AI-assisted brute-force attacks.
+
+   Implementations SHALL derive a 32-byte Master Key (`MK`) using:
+
+   *  Password: UTF-8 encoded user password.
+   *  Salt: The 32-byte `kdf_salt` from the Main Header.
+   *  Memory cost (`m`): `kdf_memory_kib` (MINIMUM 65536 KiB / 64 MiB;
+      RECOMMENDED 262144 KiB / 256 MiB for high security).
+   *  Time cost (`t`): `kdf_iterations` (MINIMUM 3; RECOMMENDED 4).
+   *  Parallelism (`p`): `kdf_parallelism` (MINIMUM 1; RECOMMENDED 4).
+   *  Output length: 32 bytes (256 bits).
+
+   Readers MUST reject encrypted archives that specify `kdf_memory_kib`
+   below 65536 or `kdf_iterations` below 3, unless the user explicitly
+   enables a legacy/insecure override flag.
+
+8.2.  Subkey Derivation (HKDF-SHA256)
+
+   Implementations MUST NOT use the Master Key (`MK`) directly for
+   encryption.  Implementations SHALL derive domain-separated 32-byte
+   subkeys using HKDF-SHA256 [RFC5869] with `salt = container_uuid`:
+
+   *  `index_key = HKDF-Expand(MK, "g3fc-v2-index-key" || edit_version, 32)`
+   *  `data_key  = HKDF-Expand(MK, "g3fc-v2-data-key", 32)`
+
+   Including `edit_version` (4-byte Little Endian) in `index_key`
+   guarantees a fresh key every time the File Index is modified.
+
+8.3.  AEAD Encryption and Nonce Construction
+
+   G3FC v2.0 supports two AEAD ciphers:
+
+   *  `encryption_algo = 1`: AES-256-GCM [NIST-SP-800-38D].
+   *  `encryption_algo = 2`: ChaCha20-Poly1305 [RFC8439].
+
+   Both ciphers use a 32-byte key, a 12-byte (96-bit) nonce, and a
+   16-byte (128-bit) authentication tag.
+
+   To prevent catastrophic nonce reuse:
+
+   *  For the *File Index*, writers SHALL generate a 12-byte
+      cryptographically secure random nonce (CSPRNG) on every write.
+   *  For *Data Chunks*, writers SHALL construct a deterministic
+      12-byte nonce:
+      `nonce = volume_idx (4B LE) || chunk_seq_id (8B LE)`.
+      Because `chunk_seq_id` is strictly monotonic and never reused
+      within a container, nonce collision is mathematically impossible.
+
+8.4.  Additional Authenticated Data (AAD)
+
+   To prevent header tampering, chunk reordering, and split-file
+   swapping, writers MUST pass AAD to the AEAD cipher:
+
+   *  *File Index AAD:*
+      `Main_Header[0..179] || "INDEX" || edit_version (4B LE)`
+
+   *  *Data Chunk AAD:*
+      `container_uuid (16B) || "CHUNK" || volume_idx (4B LE) ||`
+      `chunk_seq_id (8B LE) || uncompressed_len (4B LE)`
+
+   If an attacker modifies any byte of the Main Header, swaps two
+   chunks, or alters `uncompressed_len`, AEAD decryption SHALL fail
+   immediately.
+
+
+9.  Footer
+
+   The Footer is a fixed 80-byte block located at the exact end of the
+   .g3fc file.  Readers SHALL read the last 80 bytes first to locate
+   the File Index and Metadata FEC Block in O(1) time.
+
+   +=======+====+==========+=====================+====================+
+   |Offset |Size| Data     | Field Name          | Description        |
+   |from   |(B) | Type     |                     |                    |
+   |End    |    |          |                     |                    |
+   +=======+====+==========+=====================+====================+
+   |-80    |8   | uint64_t | file_index_offset   | Byte offset to     |
+   |       |    |          |                     | File Index.        |
+   +-------+----+----------+---------------------+--------------------+
+   |-72    |8   | uint64_t | file_index_length   | Byte length of     |
+   |       |    |          |                     | File Index.        |
+   +-------+----+----------+---------------------+--------------------+
+   |-64    |8   | uint64_t | metadata_fec_offset | Byte offset to     |
+   |       |    |          |                     | Metadata FEC (0 if |
+   |       |    |          |                     | none).             |
+   +-------+----+----------+---------------------+--------------------+
+   |-56    |8   | uint64_t | metadata_fec_length | Byte length of     |
+   |       |    |          |                     | Metadata FEC.      |
+   +-------+----+----------+---------------------+--------------------+
+   |-48    |8   | uint64_t | total_data_chunks   | Total chunk count  |
+   |       |    |          |                     | in archive.        |
+   +-------+----+----------+---------------------+--------------------+
+   |-40    |4   | uint32_t | edit_version        | MUST match Main    |
+   |       |    |          |                     | Header value.      |
+   +-------+----+----------+---------------------+--------------------+
+   |-36    |32  | byte[32] | footer_hash         | BLAKE3-256 hash of |
+   |       |    |          |                     | bytes -80 to -37.  |
+   +-------+----+----------+---------------------+--------------------+
+   |-4     |4   | char[4]  | footer_magic        | MUST be ASCII      |
+   |       |    |          |                     | "G3CE".            |
+   +-------+----+----------+---------------------+--------------------+
+
+                                 Table 5
+
+
+10.  File Operations
+
+   *Append:* To add a new file to an existing non-split archive, the
+   writer SHALL append new encrypted data chunks starting at the
+   previous `file_index_offset`, increment `edit_version`, derive a
+   new `index_key`, write the updated File Index, write the new
+   Metadata FEC Block, update the Main Header, and write the new
+   Footer.  Existing data chunks MUST NOT be moved.
+
+   *Deletion:* To delete an entry, the writer SHALL set `status = 2`
+   in the File Index and increment `edit_version`.  A separate
+   compaction operation MAY rewrite the archive to physically remove
+   deleted chunks.
+
+
+11.  IANA Considerations
+
+   This document updates the media type registration in the
+   "application" tree for G3FC version 2.0:
+
+   Type name:  application
+
+   Subtype name:  vnd.g3pix.g3fc
+
+   Required parameters:  N/A
+
+   Optional parameters:  version (e.g., "2.0")
+
+   Encoding considerations:  binary
+
+   Security considerations:  See Section 12 of this document.
+
+   Interoperability considerations:  This document specifies format
+      version 2.0.  All multi-byte integers use Little Endian byte
+      order.  Reed-Solomon FEC uses GF(2^8) with polynomial 0x11D and
+      a systematic Cauchy matrix.
+
+   Published specification:  This document.
+
+   Applications that use this media type:  G3FC Archiver Tool and
+      compatible archiving utilities.
+
+   Additional information:
+      Magic number(s):  0x47 0x33 0x46 0x43 (ASCII "G3FC") at offset 0.
+                        0x47 0x33 0x43 0x45 (ASCII "G3CE") at EOF-4.
+      File extension(s):  .g3fc, .g3fc<n>, .g3fc.fec<n>
+      Macintosh file type code(s):  N/A
+
+   Person & email address to contact for further information:
+      g3fc@g3pix.com.br
+
+   Intended usage:  COMMON
+
+   Restrictions on usage:  None
+
+   Author:  Lucas Guimarães
+
+   Change controller:  G3Pix
+
+
+12.  Security Considerations
+
+   *  *Resistance to GPU and AI Attacks:* Argon2id forces attackers to
+      allocate large amounts of RAM per password guess.  This memory
+      requirement neutralizes massive parallelization on GPUs and
+      ASICs.  However, users MUST still select high-entropy passwords
+      to resist AI-driven dictionary attacks.
+
+   *  *Header Integrity:* Although the Main Header is plaintext,
+      binding bytes 0..179 into the File Index AAD prevents attackers
+      from altering KDF parameters, flags, or timestamps without
+      triggering an authentication failure.
+
+   *  *Path Traversal:* Extractors MUST reject any `path` entry that
+      contains "..", starts with "/", or resolves outside the target
+      extraction directory.  Extractors MUST also validate
+      `symlink_target` before creating symbolic links.
+
+   *  *Decompression Bombs:* Extractors MUST verify that each chunk's
+      decompressed output does not exceed `uncompressed_len` and
+      `chunk_size`.  Extractors MUST abort immediately if the
+      Zstandard decoder exceeds these bounds.
+
+   *  *Zeroization:* Implementations SHOULD overwrite the Master Key
+      (`MK`), subkeys, and plaintext password buffers in memory with
+      zeros immediately after use.
+
+
+13.  References
+
+13.1.  Normative References
+
+   [RFC2119]  Bradner, S., "Key words for use in RFCs to Indicate
+              Requirement Levels", BCP 14, RFC 2119, March 1997.
+
+   [RFC5869]  Krawczyk, H. and P. Eronen, "HMAC-based Extract-and-
+              Expand Key Derivation Function (HKDF)", RFC 5869,
+              May 2010.
+
+   [RFC8174]  Leiba, B., "Ambiguity of Uppercase vs Lowercase in
+              RFC 2119 Key Words", BCP 14, RFC 8174, May 2017.
+
+   [RFC8439]  Nir, Y. and A. Langley, "ChaCha20 and Poly1305 for IETF
+              Protocols", RFC 8439, June 2018.
+
+   [RFC8878]  Collet, Y. and M. Kucherawy, Ed., "Zstandard Compression
+              and the 'application/zstd' Media Type", RFC 8878,
+              February 2021.
+
+   [RFC8949]  Bormann, C. and P. Hoffman, "Concise Binary Object
+              Representation (CBOR)", STD 94, RFC 8949, December 2020.
+
+   [RFC9106]  Biryukov, A., Dinu, D., Khovratovich, D., and S.
+              Josefsson, "Argon2 Memory-Hard Function for Password
+              Hashing and Proof-of-Work Applications", RFC 9106,
+              September 2021.
+
+   [NIST-SP-800-38D]
+              Dworkin, M., "Recommendation for Block Cipher Modes of
+              Operation: Galois/Counter Mode (GCM) and GMAC", NIST
+              Special Publication 800-38D, November 2007.
+
+13.2.  Informative References
+
+   [BLAKE3]   O'Connor, J., Aumasson, J.-P., Neves, S., and Z.
+              Wilcox-O'Hearn, "BLAKE3: one function, fast everywhere",
+              2020.
+
+
+Author's Address
+
+   Lucas Guimaraes
+   G3Pix
+   Rua Santa Clara, 1049, Centro
+   Braganca Paulista-Sao Paulo
+   12900-190
+   Brazil
+   Email: g3fc@g3pix.com.br
+   URI:   https://g3pix.com.br/g3fc/

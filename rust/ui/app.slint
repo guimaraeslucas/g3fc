@@ -1,0 +1,982 @@
+import {
+    Button,
+    CheckBox,
+    ComboBox,
+    HorizontalBox,
+    LineEdit,
+    ListView,
+    Palette,
+    ProgressIndicator,
+    TextEdit,
+    VerticalBox,
+} from "std-widgets.slint";
+
+export struct FileRow {
+    path: string,
+    entry-type: string,
+    size-text: string,
+    stored-text: string,
+    status-text: string,
+    mode-text: string,
+    modified-text: string,
+}
+
+export component AppWindow inherits Window {
+    title: "G3PIX G3FC Archiver 2.0";
+    min-width: 1020px;
+    min-height: 660px;
+    preferred-width: 1160px;
+    preferred-height: 740px;
+    background: Palette.background;
+
+    property <bool> is-dark: Palette.color-scheme == ColorScheme.dark;
+
+    // Archive state
+    in-out property <bool> archive-open: false;
+    in-out property <string> archive-path: "No archive open — drag & drop files to compress or a .g3fc file to open/extract";
+    in-out property <bool> busy: false;
+    in-out property <string> progress-stage: "";
+    in-out property <string> progress-detail: "";
+    in-out property <float> progress-value: 0.0;
+    in-out property <bool> progress-indeterminate: true;
+    in-out property <string> status-text: "Ready";
+    in-out property <string> summary-text: "No container loaded";
+    in-out property <bool> drop-hovering: false;
+    in-out property <int> drop-mode-index: 0;
+    in-out property <[FileRow]> rows: [];
+    in-out property <int> selected-row: -1;
+
+    // Filter / view state
+    in-out property <string> filter-pattern: "";
+    in-out property <bool> filter-regex: false;
+    in-out property <bool> filter-case-insensitive: true;
+    in-out property <bool> show-hidden: false;
+    in-out property <bool> show-deleted: false;
+
+    // Modal state ("", "create", "password", "properties", "extract", "limits", "report")
+    in-out property <string> active-modal: "";
+
+    // Create modal state
+    in-out property <string> create-output: "";
+    in-out property <string> create-inputs-summary: "No input files or folders selected";
+    in-out property <int> create-compression-idx: 1;
+    in-out property <string> create-compression-level: "6";
+    in-out property <string> create-chunk-size: "4MiB";
+    in-out property <int> create-encryption-idx: 0;
+    in-out property <string> create-password: "";
+    in-out property <string> create-kdf-memory: "262144";
+    in-out property <string> create-kdf-iterations: "4";
+    in-out property <string> create-kdf-parallelism: "4";
+    in-out property <bool> create-allow-insecure-kdf: false;
+    in-out property <bool> create-fec-enabled: false;
+    in-out property <string> create-fec-data: "10";
+    in-out property <string> create-fec-parity: "2";
+    in-out property <string> create-fec-shard-size: "64KiB";
+    in-out property <string> create-split-size: "";
+    in-out property <bool> create-follow-symlinks: false;
+    in-out property <bool> create-preserve-base-dir: true;
+
+    // Password prompt modal state
+    in-out property <string> pw-prompt-title: "Enter Archive Password";
+    in-out property <string> pw-input: "";
+    in-out property <bool> pw-allow-insecure-kdf: false;
+    in-out property <bool> pw-auto-repair-metadata: false;
+
+    // Entry properties modal state
+    in-out property <string> prop-path: "";
+    in-out property <string> prop-type: "";
+    in-out property <string> prop-uuid: "";
+    in-out property <string> prop-size: "";
+    in-out property <string> prop-stored: "";
+    in-out property <string> prop-chunks: "";
+    in-out property <string> prop-blake3: "";
+    in-out property <string> prop-symlink: "";
+    in-out property <int> prop-status-idx: 0;
+    in-out property <string> prop-permissions: "0644";
+    in-out property <string> prop-uid: "";
+    in-out property <string> prop-gid: "";
+    in-out property <string> prop-mtime: "";
+
+    // Extract modal state
+    in-out property <string> ext-dest: "";
+    in-out property <bool> ext-selected-only: false;
+    in-out property <bool> ext-overwrite: true;
+    in-out property <bool> ext-preserve-perms: true;
+    in-out property <bool> ext-preserve-times: true;
+    in-out property <bool> ext-include-hidden: false;
+    in-out property <bool> ext-create-symlinks: false;
+
+    // Limits & security modal state
+    in-out property <string> lim-max-file-size: "16GiB";
+    in-out property <string> lim-max-total-size: "64GiB";
+    in-out property <string> lim-max-file-count: "1000000";
+    in-out property <string> lim-max-chunk-count: "1000000";
+    in-out property <string> lim-max-index-size: "256MiB";
+    in-out property <string> lim-max-ratio: "0";
+    in-out property <string> lim-max-kdf-memory: "2097152";
+    in-out property <string> lim-max-kdf-iterations: "100";
+    in-out property <bool> lim-allow-insecure-kdf: false;
+    in-out property <bool> lim-auto-repair-metadata: false;
+
+    // Report / info / about modal state
+    in-out property <string> report-title: "Information";
+    in-out property <string> report-text: "";
+
+    // Callbacks
+    callback new-archive-requested();
+    callback open-archive-requested();
+    callback close-archive-requested();
+    callback export-json-requested();
+    callback exit-requested();
+
+    callback add-files-requested();
+    callback add-folder-requested();
+    callback extract-all-requested();
+    callback extract-selected-requested();
+    callback save-single-requested();
+    callback verify-requested();
+    callback repair-requested();
+    callback purge-requested();
+    callback restore-all-requested();
+
+    callback properties-requested();
+    callback set-entry-status(string);
+    callback delete-entry-requested();
+    callback restore-entry-requested();
+
+    callback filter-changed();
+    callback show-limits-requested();
+    callback show-info-requested();
+    callback show-about-requested();
+
+    callback create-browse-output();
+    callback create-add-files();
+    callback create-add-folder();
+    callback create-clear-inputs();
+    callback create-confirm();
+
+    callback password-confirm();
+    callback password-cancel();
+
+    callback properties-save();
+
+    callback extract-browse-dest();
+    callback extract-confirm();
+
+    callback limits-save();
+    callback limits-reset();
+
+    callback close-modal();
+
+    MenuBar {
+        Menu {
+            title: "File";
+            MenuItem {
+                title: "New Archive...";
+                enabled: !root.busy;
+                activated => { root.new-archive-requested(); }
+            }
+            MenuItem {
+                title: "Open Archive...";
+                enabled: !root.busy;
+                activated => { root.open-archive-requested(); }
+            }
+            MenuItem {
+                title: "Close Archive";
+                enabled: root.archive-open && !root.busy;
+                activated => { root.close-archive-requested(); }
+            }
+            MenuSeparator {}
+            MenuItem {
+                title: "Export Metadata (JSON)...";
+                enabled: root.archive-open && !root.busy;
+                activated => { root.export-json-requested(); }
+            }
+            MenuSeparator {}
+            MenuItem {
+                title: "Exit";
+                activated => { root.exit-requested(); }
+            }
+        }
+        Menu {
+            title: "Archive";
+            MenuItem {
+                title: "Add Files...";
+                enabled: root.archive-open && !root.busy;
+                activated => { root.add-files-requested(); }
+            }
+            MenuItem {
+                title: "Add Folder...";
+                enabled: root.archive-open && !root.busy;
+                activated => { root.add-folder-requested(); }
+            }
+            MenuSeparator {}
+            MenuItem {
+                title: "Extract All...";
+                enabled: root.archive-open && !root.busy;
+                activated => { root.extract-all-requested(); }
+            }
+            MenuItem {
+                title: "Extract Selected...";
+                enabled: root.archive-open && root.selected-row >= 0 && !root.busy;
+                activated => { root.extract-selected-requested(); }
+            }
+            MenuItem {
+                title: "Save Single File As...";
+                enabled: root.archive-open && root.selected-row >= 0 && !root.busy;
+                activated => { root.save-single-requested(); }
+            }
+            MenuSeparator {}
+            MenuItem {
+                title: "Verify Integrity";
+                enabled: root.archive-open && !root.busy;
+                activated => { root.verify-requested(); }
+            }
+            MenuItem {
+                title: "Repair via Reed-Solomon FEC...";
+                enabled: !root.busy;
+                activated => { root.repair-requested(); }
+            }
+            MenuItem {
+                title: "Purge / Compact Deleted";
+                enabled: root.archive-open && !root.busy;
+                activated => { root.purge-requested(); }
+            }
+        }
+        Menu {
+            title: "Entry";
+            MenuItem {
+                title: "Properties...";
+                enabled: root.archive-open && root.selected-row >= 0 && !root.busy;
+                activated => { root.properties-requested(); }
+            }
+            MenuSeparator {}
+            MenuItem {
+                title: "Set Status: Normal";
+                enabled: root.archive-open && root.selected-row >= 0 && !root.busy;
+                activated => { root.set-entry-status("normal"); }
+            }
+            MenuItem {
+                title: "Set Status: Hidden";
+                enabled: root.archive-open && root.selected-row >= 0 && !root.busy;
+                activated => { root.set-entry-status("hidden"); }
+            }
+            MenuItem {
+                title: "Delete Entry";
+                enabled: root.archive-open && root.selected-row >= 0 && !root.busy;
+                activated => { root.delete-entry-requested(); }
+            }
+            MenuItem {
+                title: "Restore Entry";
+                enabled: root.archive-open && root.selected-row >= 0 && !root.busy;
+                activated => { root.restore-entry-requested(); }
+            }
+            MenuSeparator {}
+            MenuItem {
+                title: "Restore All Deleted";
+                enabled: root.archive-open && !root.busy;
+                activated => { root.restore-all-requested(); }
+            }
+        }
+        Menu {
+            title: "View";
+            MenuItem {
+                title: "Show Hidden Entries";
+                checkable: true;
+                checked <=> root.show-hidden;
+                activated => { root.filter-changed(); }
+            }
+            MenuItem {
+                title: "Show Deleted Entries";
+                checkable: true;
+                checked <=> root.show-deleted;
+                activated => { root.filter-changed(); }
+            }
+            MenuSeparator {}
+            MenuItem {
+                title: "Refresh";
+                enabled: root.archive-open;
+                activated => { root.filter-changed(); }
+            }
+        }
+        Menu {
+            title: "Tools";
+            MenuItem {
+                title: "Security & Anti-Zipbomb Limits...";
+                enabled: !root.busy;
+                activated => { root.show-limits-requested(); }
+            }
+            MenuItem {
+                title: "Archive Summary...";
+                enabled: root.archive-open && !root.busy;
+                activated => { root.show-info-requested(); }
+            }
+        }
+        Menu {
+            title: "Help";
+            MenuItem {
+                title: "About G3PIX G3FC Archiver 2.0";
+                activated => { root.show-about-requested(); }
+            }
+        }
+    }
+
+    VerticalBox {
+        padding: 8px;
+        spacing: 6px;
+
+        // WinZip / WinRAR style action toolbar
+        Rectangle {
+            background: Palette.alternate-background;
+            border-radius: 6px;
+            border-width: 1px;
+            border-color: Palette.border;
+            min-height: 44px;
+
+            HorizontalLayout {
+                padding: 6px;
+                spacing: 6px;
+                alignment: start;
+
+                Button {
+                    text: "New";
+                    enabled: !root.busy;
+                    clicked => { root.new-archive-requested(); }
+                }
+                Button {
+                    text: "Open";
+                    enabled: !root.busy;
+                    clicked => { root.open-archive-requested(); }
+                }
+                Button {
+                    text: "Add Files";
+                    enabled: root.archive-open && !root.busy;
+                    clicked => { root.add-files-requested(); }
+                }
+                Button {
+                    text: "Add Folder";
+                    enabled: root.archive-open && !root.busy;
+                    clicked => { root.add-folder-requested(); }
+                }
+                Button {
+                    text: "Extract";
+                    enabled: root.archive-open && !root.busy;
+                    clicked => { root.extract-all-requested(); }
+                }
+                Button {
+                    text: "Properties";
+                    enabled: root.archive-open && root.selected-row >= 0 && !root.busy;
+                    clicked => { root.properties-requested(); }
+                }
+                Button {
+                    text: "Delete";
+                    enabled: root.archive-open && root.selected-row >= 0 && !root.busy;
+                    clicked => { root.delete-entry-requested(); }
+                }
+                Button {
+                    text: "Purge";
+                    enabled: root.archive-open && !root.busy;
+                    clicked => { root.purge-requested(); }
+                }
+                Button {
+                    text: "Verify";
+                    enabled: root.archive-open && !root.busy;
+                    clicked => { root.verify-requested(); }
+                }
+                Button {
+                    text: "Repair";
+                    enabled: !root.busy;
+                    clicked => { root.repair-requested(); }
+                }
+                Button {
+                    text: "Close";
+                    enabled: root.archive-open && !root.busy;
+                    clicked => { root.close-archive-requested(); }
+                }
+            }
+        }
+
+        // Archive path + live search + drag-and-drop mode bar
+        HorizontalBox {
+            spacing: 8px;
+
+            LineEdit {
+                text: root.archive-path;
+                read-only: true;
+                horizontal-stretch: 2;
+            }
+            LineEdit {
+                placeholder-text: "Find / filter...";
+                text <=> root.filter-pattern;
+                horizontal-stretch: 1;
+                edited => { root.filter-changed(); }
+            }
+            CheckBox {
+                text: "Regex";
+                checked <=> root.filter-regex;
+                toggled => { root.filter-changed(); }
+            }
+            CheckBox {
+                text: "Aa";
+                checked <=> root.filter-case-insensitive;
+                toggled => { root.filter-changed(); }
+            }
+            CheckBox {
+                text: "Hidden";
+                checked <=> root.show-hidden;
+                toggled => { root.filter-changed(); }
+            }
+            CheckBox {
+                text: "Deleted";
+                checked <=> root.show-deleted;
+                toggled => { root.filter-changed(); }
+            }
+            ComboBox {
+                model: ["Drop .g3fc: Open", "Drop .g3fc: Extract"];
+                current-index <=> root.drop-mode-index;
+                width: 170px;
+            }
+        }
+
+        // File listing table with header and context menu
+        Rectangle {
+            background: Palette.background;
+            border-width: 1px;
+            border-color: root.drop-hovering ? Palette.accent-background : Palette.border;
+            border-radius: 6px;
+            vertical-stretch: 1;
+
+            VerticalLayout {
+                // Table header
+                Rectangle {
+                    height: 30px;
+                    background: Palette.alternate-background;
+                    border-top-left-radius: 6px;
+                    border-top-right-radius: 6px;
+
+                    HorizontalLayout {
+                        padding-left: 10px;
+                        padding-right: 10px;
+                        spacing: 12px;
+
+                        Text { text: "Path"; font-weight: 700; vertical-alignment: center; horizontal-stretch: 4; color: Palette.foreground; }
+                        Text { text: "Type"; font-weight: 700; vertical-alignment: center; width: 76px; color: Palette.foreground; }
+                        Text { text: "Size"; font-weight: 700; vertical-alignment: center; width: 92px; horizontal-alignment: right; color: Palette.foreground; }
+                        Text { text: "Stored"; font-weight: 700; vertical-alignment: center; width: 92px; horizontal-alignment: right; color: Palette.foreground; }
+                        Text { text: "Status"; font-weight: 700; vertical-alignment: center; width: 74px; color: Palette.foreground; }
+                        Text { text: "Mode"; font-weight: 700; vertical-alignment: center; width: 58px; color: Palette.foreground; }
+                        Text { text: "Modified (UTC)"; font-weight: 700; vertical-alignment: center; width: 165px; color: Palette.foreground; }
+                    }
+                }
+
+                // Empty state hint or ListView
+                if root.rows.length == 0 : Rectangle {
+                    vertical-stretch: 1;
+                    VerticalLayout {
+                        alignment: center;
+                        spacing: 8px;
+                        Text {
+                            text: root.archive-open ? "No entries match the current filter." : "Drop files/folders here to create a .g3fc archive, or drop a .g3fc file to open/extract.";
+                            horizontal-alignment: center;
+                            color: root.is-dark ? #cbd5e1 : #64748b;
+                            font-size: 14px;
+                        }
+                        Text {
+                            text: root.archive-open ? "Drop files onto this window to fast-append them to the open archive." : "Use File -> New Archive / Open Archive or the toolbar buttons above.";
+                            horizontal-alignment: center;
+                            color: root.is-dark ? #94a3b8 : #94a3b8;
+                            font-size: 12px;
+                        }
+                    }
+                }
+
+                if root.rows.length > 0 : ListView {
+                    vertical-stretch: 1;
+                    for row[idx] in root.rows : Rectangle {
+                        height: 28px;
+                        background: idx == root.selected-row ? Palette.selection-background : (Math.mod(idx, 2) == 0 ? Palette.background : Palette.alternate-background);
+
+                        HorizontalLayout {
+                            padding-left: 10px;
+                            padding-right: 10px;
+                            spacing: 12px;
+
+                            Text {
+                                text: row.path;
+                                vertical-alignment: center;
+                                horizontal-stretch: 4;
+                                overflow: elide;
+                                color: idx == root.selected-row ? Palette.selection-foreground : (row.status-text == "deleted" ? (root.is-dark ? #f87171 : #991b1b) : (row.status-text == "hidden" ? (root.is-dark ? #94a3b8 : #64748b) : Palette.foreground));
+                            }
+                            Text { text: row.entry-type; vertical-alignment: center; width: 76px; color: idx == root.selected-row ? Palette.selection-foreground : Palette.foreground; }
+                            Text { text: row.size-text; vertical-alignment: center; width: 92px; horizontal-alignment: right; color: idx == root.selected-row ? Palette.selection-foreground : Palette.foreground; }
+                            Text { text: row.stored-text; vertical-alignment: center; width: 92px; horizontal-alignment: right; color: idx == root.selected-row ? Palette.selection-foreground : Palette.foreground; }
+                            Text { text: row.status-text; vertical-alignment: center; width: 74px; color: idx == root.selected-row ? Palette.selection-foreground : Palette.foreground; }
+                            Text { text: row.mode-text; vertical-alignment: center; width: 58px; color: idx == root.selected-row ? Palette.selection-foreground : Palette.foreground; }
+                            Text { text: row.modified-text; vertical-alignment: center; width: 165px; color: idx == root.selected-row ? Palette.selection-foreground : Palette.foreground; }
+                        }
+
+                        TouchArea {
+                            clicked => { root.selected-row = idx; }
+                            double-clicked => {
+                                root.selected-row = idx;
+                                root.properties-requested();
+                            }
+                        }
+
+                        ContextMenuArea {
+                            Menu {
+                                MenuItem {
+                                    title: "Properties...";
+                                    activated => {
+                                        root.selected-row = idx;
+                                        root.properties-requested();
+                                    }
+                                }
+                                MenuItem {
+                                    title: "Extract Selected...";
+                                    activated => {
+                                        root.selected-row = idx;
+                                        root.extract-selected-requested();
+                                    }
+                                }
+                                MenuItem {
+                                    title: "Save File As...";
+                                    activated => {
+                                        root.selected-row = idx;
+                                        root.save-single-requested();
+                                    }
+                                }
+                                MenuSeparator {}
+                                MenuItem {
+                                    title: "Set Status: Normal";
+                                    activated => {
+                                        root.selected-row = idx;
+                                        root.set-entry-status("normal");
+                                    }
+                                }
+                                MenuItem {
+                                    title: "Set Status: Hidden";
+                                    activated => {
+                                        root.selected-row = idx;
+                                        root.set-entry-status("hidden");
+                                    }
+                                }
+                                MenuItem {
+                                    title: "Delete Entry";
+                                    activated => {
+                                        root.selected-row = idx;
+                                        root.delete-entry-requested();
+                                    }
+                                }
+                                MenuItem {
+                                    title: "Restore Entry";
+                                    activated => {
+                                        root.selected-row = idx;
+                                        root.restore-entry-requested();
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Visual drag-and-drop highlight overlay
+            if root.drop-hovering : Rectangle {
+                background: root.is-dark ? #3b82f633 : #2563eb22;
+                border-width: 2px;
+                border-color: Palette.accent-background;
+                border-radius: 6px;
+
+                Text {
+                    text: root.archive-open ? "Drop to append files/folders or open/extract dropped .g3fc archive" : "Drop files/folders to compress, or drop .g3fc archive to open/extract";
+                    color: Palette.accent-background;
+                    font-size: 16px;
+                    font-weight: 700;
+                    horizontal-alignment: center;
+                    vertical-alignment: center;
+                }
+            }
+        }
+
+        // Status bar
+        Rectangle {
+            height: 30px;
+            background: Palette.alternate-background;
+            border-width: 1px;
+            border-color: Palette.border;
+            border-radius: 4px;
+
+            HorizontalLayout {
+                padding-left: 10px;
+                padding-right: 10px;
+                spacing: 12px;
+
+                Text {
+                    text: root.busy ? "Working: " + root.status-text : root.status-text;
+                    vertical-alignment: center;
+                    horizontal-stretch: 1;
+                    overflow: elide;
+                    color: Palette.foreground;
+                }
+                Text {
+                    text: root.summary-text;
+                    vertical-alignment: center;
+                    color: Palette.foreground;
+                }
+            }
+        }
+    }
+
+    // Modal backdrop & overlays
+    if root.active-modal != "" : Rectangle {
+        background: #0f172a88;
+
+        // Absorb clicks outside modal cards
+        TouchArea {}
+
+        // 1. Create Archive Modal
+        if root.active-modal == "create" : Rectangle {
+            width: min(780px, parent.width - 32px);
+            height: min(520px, parent.height - 32px);
+            background: Palette.background;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Palette.border;
+            clip: true;
+
+            VerticalLayout {
+                padding: 16px;
+                spacing: 10px;
+
+                Text { text: "Create New G3FC v2.0 Archive"; font-size: 17px; font-weight: 700; color: Palette.foreground; }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: "Output (.g3fc):"; width: 105px; vertical-alignment: center; color: Palette.foreground; }
+                    LineEdit { text <=> root.create-output; min-width: 120px; horizontal-stretch: 1; placeholder-text: "Select destination .g3fc file"; }
+                    Button { text: "Browse..."; clicked => { root.create-browse-output(); } }
+                }
+
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: "Inputs:"; width: 105px; vertical-alignment: center; color: Palette.foreground; }
+                    LineEdit { text: root.create-inputs-summary; read-only: true; min-width: 120px; horizontal-stretch: 1; }
+                    Button { text: "+ Files"; clicked => { root.create-add-files(); } }
+                    Button { text: "+ Folder"; clicked => { root.create-add-folder(); } }
+                    Button { text: "Clear"; clicked => { root.create-clear-inputs(); } }
+                }
+
+                GridLayout {
+                    spacing: 8px;
+
+                    Row {
+                        Text { text: "Compression:"; vertical-alignment: center; color: Palette.foreground; }
+                        ComboBox { model: ["None", "Zstandard"]; current-index <=> root.create-compression-idx; min-width: 120px; horizontal-stretch: 1; }
+                        Text { text: "Level (1-22):"; vertical-alignment: center; color: Palette.foreground; }
+                        LineEdit { text <=> root.create-compression-level; min-width: 110px; horizontal-stretch: 1; }
+                    }
+                    Row {
+                        Text { text: "Chunk Size:"; vertical-alignment: center; color: Palette.foreground; }
+                        LineEdit { text <=> root.create-chunk-size; min-width: 110px; horizontal-stretch: 1; }
+                        Text { text: "Split Size:"; vertical-alignment: center; color: Palette.foreground; }
+                        LineEdit { text <=> root.create-split-size; min-width: 110px; horizontal-stretch: 1; placeholder-text: "Optional (e.g. 100MiB)"; }
+                    }
+                    Row {
+                        Text { text: "Encryption:"; vertical-alignment: center; color: Palette.foreground; }
+                        ComboBox { model: ["None", "AES-256-GCM", "ChaCha20-Poly1305"]; current-index <=> root.create-encryption-idx; min-width: 120px; horizontal-stretch: 1; }
+                        Text { text: "Password:"; vertical-alignment: center; color: Palette.foreground; }
+                        LineEdit {
+                            text <=> root.create-password;
+                            min-width: 110px;
+                            horizontal-stretch: 1;
+                            input-type: InputType.password;
+                            placeholder-text: root.create-encryption-idx == 0 ? "Optional (uses AES-256-GCM)" : "Required for encryption";
+                        }
+                    }
+                    Row {
+                        Text { text: "Argon2id KiB:"; vertical-alignment: center; color: Palette.foreground; }
+                        LineEdit { text <=> root.create-kdf-memory; min-width: 110px; horizontal-stretch: 1; }
+                        Text { text: "Iters / Lanes:"; vertical-alignment: center; color: Palette.foreground; }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            LineEdit { text <=> root.create-kdf-iterations; min-width: 56px; horizontal-stretch: 1; }
+                            LineEdit { text <=> root.create-kdf-parallelism; min-width: 56px; horizontal-stretch: 1; }
+                        }
+                    }
+                    Row {
+                        CheckBox { text: "Enable RS FEC"; checked <=> root.create-fec-enabled; }
+                        HorizontalLayout {
+                            spacing: 6px;
+                            Text { text: "k:"; vertical-alignment: center; color: Palette.foreground; }
+                            LineEdit { text <=> root.create-fec-data; min-width: 56px; horizontal-stretch: 1; }
+                            Text { text: "m:"; vertical-alignment: center; color: Palette.foreground; }
+                            LineEdit { text <=> root.create-fec-parity; min-width: 56px; horizontal-stretch: 1; }
+                        }
+                        Text { text: "FEC Shard S:"; vertical-alignment: center; color: Palette.foreground; }
+                        LineEdit { text <=> root.create-fec-shard-size; min-width: 110px; horizontal-stretch: 1; }
+                    }
+                }
+
+                HorizontalLayout {
+                    spacing: 14px;
+                    CheckBox { text: "Preserve Base Dir"; checked <=> root.create-preserve-base-dir; }
+                    CheckBox { text: "Follow Symlinks"; checked <=> root.create-follow-symlinks; }
+                    CheckBox { text: "Allow Weak KDF"; checked <=> root.create-allow-insecure-kdf; }
+                }
+
+                Rectangle { vertical-stretch: 1; }
+
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    Button { text: "Cancel"; clicked => { root.close-modal(); } }
+                    Button { text: "Create Archive"; primary: true; enabled: !root.busy; clicked => { root.create-confirm(); } }
+                }
+            }
+        }
+
+        // 2. Password & Open Options Modal
+        if root.active-modal == "password" : Rectangle {
+            width: min(460px, parent.width - 32px);
+            height: min(260px, parent.height - 32px);
+            background: Palette.background;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Palette.border;
+            clip: true;
+
+            VerticalLayout {
+                padding: 16px;
+                spacing: 10px;
+
+                Text { text: root.pw-prompt-title; font-size: 16px; font-weight: 700; color: Palette.foreground; }
+                LineEdit {
+                    text <=> root.pw-input;
+                    min-width: 120px;
+                    input-type: InputType.password;
+                    placeholder-text: "Enter archive password";
+                    accepted => { root.password-confirm(); }
+                }
+                CheckBox { text: "Allow KDF below RFC minimum"; checked <=> root.pw-allow-insecure-kdf; }
+                CheckBox { text: "Auto-repair metadata via FEC if damaged"; checked <=> root.pw-auto-repair-metadata; }
+                Rectangle { vertical-stretch: 1; }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    Button { text: "Cancel"; clicked => { root.password-cancel(); } }
+                    Button { text: "Unlock"; primary: true; clicked => { root.password-confirm(); } }
+                }
+            }
+        }
+
+        // 3. Entry Properties Modal
+        if root.active-modal == "properties" : Rectangle {
+            width: min(680px, parent.width - 32px);
+            height: min(520px, parent.height - 32px);
+            background: Palette.background;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Palette.border;
+            clip: true;
+
+            VerticalLayout {
+                padding: 16px;
+                spacing: 8px;
+
+                Text { text: "Entry Properties"; font-size: 17px; font-weight: 700; color: Palette.foreground; }
+
+                GridLayout {
+                    spacing: 6px;
+                    Row { Text { text: "Path:"; width: 145px; font-weight: 600; vertical-alignment: center; color: Palette.foreground; } LineEdit { text: root.prop-path; read-only: true; min-width: 140px; horizontal-stretch: 1; } }
+                    Row { Text { text: "Type / UUID:"; width: 145px; font-weight: 600; vertical-alignment: center; color: Palette.foreground; } LineEdit { text: root.prop-type + "  (" + root.prop-uuid + ")"; read-only: true; min-width: 140px; horizontal-stretch: 1; } }
+                    Row { Text { text: "Size / Stored:"; width: 145px; font-weight: 600; vertical-alignment: center; color: Palette.foreground; } LineEdit { text: root.prop-size + " / " + root.prop-stored + " (" + root.prop-chunks + " chunks)"; read-only: true; min-width: 140px; horizontal-stretch: 1; } }
+                    Row { Text { text: "BLAKE3-256:"; width: 145px; font-weight: 600; vertical-alignment: center; color: Palette.foreground; } LineEdit { text: root.prop-blake3; read-only: true; min-width: 140px; horizontal-stretch: 1; } }
+                    Row { Text { text: "Symlink Target:"; width: 145px; font-weight: 600; vertical-alignment: center; color: Palette.foreground; } LineEdit { text: root.prop-symlink; read-only: true; min-width: 140px; horizontal-stretch: 1; } }
+                    Row {
+                        Text { text: "Status:"; width: 145px; font-weight: 600; vertical-alignment: center; color: Palette.foreground; }
+                        ComboBox { model: ["normal", "hidden", "deleted"]; current-index <=> root.prop-status-idx; min-width: 140px; horizontal-stretch: 1; }
+                    }
+                    Row { Text { text: "Permissions (octal):"; width: 145px; font-weight: 600; vertical-alignment: center; color: Palette.foreground; } LineEdit { text <=> root.prop-permissions; min-width: 140px; horizontal-stretch: 1; } }
+                    Row {
+                        Text { text: "POSIX UID / GID:"; width: 145px; font-weight: 600; vertical-alignment: center; color: Palette.foreground; }
+                        HorizontalLayout {
+                            spacing: 8px;
+                            LineEdit { text <=> root.prop-uid; min-width: 80px; horizontal-stretch: 1; placeholder-text: "UID (blank = none)"; }
+                            LineEdit { text <=> root.prop-gid; min-width: 80px; horizontal-stretch: 1; placeholder-text: "GID (blank = none)"; }
+                        }
+                    }
+                    Row { Text { text: "Modified (RFC 3339):"; width: 145px; font-weight: 600; vertical-alignment: center; color: Palette.foreground; } LineEdit { text <=> root.prop-mtime; min-width: 140px; horizontal-stretch: 1; } }
+                }
+
+                Rectangle { vertical-stretch: 1; }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    Button { text: "Close"; clicked => { root.close-modal(); } }
+                    Button { text: "Save Properties"; primary: true; enabled: !root.busy; clicked => { root.properties-save(); } }
+                }
+            }
+        }
+
+        // 4. Extract Options Modal
+        if root.active-modal == "extract" : Rectangle {
+            width: min(540px, parent.width - 32px);
+            height: min(360px, parent.height - 32px);
+            background: Palette.background;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Palette.border;
+            clip: true;
+
+            VerticalLayout {
+                padding: 16px;
+                spacing: 10px;
+
+                Text { text: root.ext-selected-only ? "Extract Selected Entry" : "Extract Archive"; font-size: 17px; font-weight: 700; color: Palette.foreground; }
+                HorizontalLayout {
+                    spacing: 8px;
+                    Text { text: "Destination:"; width: 90px; vertical-alignment: center; color: Palette.foreground; }
+                    LineEdit { text <=> root.ext-dest; min-width: 120px; horizontal-stretch: 1; }
+                    Button { text: "Browse..."; clicked => { root.extract-browse-dest(); } }
+                }
+                CheckBox { text: "Overwrite existing files"; checked <=> root.ext-overwrite; }
+                CheckBox { text: "Preserve POSIX permissions"; checked <=> root.ext-preserve-perms; }
+                CheckBox { text: "Preserve modification timestamps"; checked <=> root.ext-preserve-times; }
+                CheckBox { text: "Include hidden entries"; checked <=> root.ext-include-hidden; }
+                CheckBox { text: "Recreate validated symbolic links"; checked <=> root.ext-create-symlinks; }
+
+                Rectangle { vertical-stretch: 1; }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    Button { text: "Cancel"; clicked => { root.close-modal(); } }
+                    Button { text: "Extract"; primary: true; enabled: !root.busy; clicked => { root.extract-confirm(); } }
+                }
+            }
+        }
+
+        // 5. Security & Anti-Zipbomb Limits Modal
+        if root.active-modal == "limits" : Rectangle {
+            width: min(560px, parent.width - 32px);
+            height: min(540px, parent.height - 32px);
+            background: Palette.background;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Palette.border;
+            clip: true;
+
+            VerticalLayout {
+                padding: 16px;
+                spacing: 10px;
+
+                Text { text: "Security & Anti-Zipbomb Limits"; font-size: 17px; font-weight: 700; color: Palette.foreground; }
+                GridLayout {
+                    spacing: 8px;
+                    Row { Text { text: "Max File Size:"; width: 155px; vertical-alignment: center; color: Palette.foreground; } LineEdit { text <=> root.lim-max-file-size; min-width: 140px; horizontal-stretch: 1; } }
+                    Row { Text { text: "Max Total Extract:"; width: 155px; vertical-alignment: center; color: Palette.foreground; } LineEdit { text <=> root.lim-max-total-size; min-width: 140px; horizontal-stretch: 1; } }
+                    Row { Text { text: "Max Entry Count:"; width: 155px; vertical-alignment: center; color: Palette.foreground; } LineEdit { text <=> root.lim-max-file-count; min-width: 140px; horizontal-stretch: 1; } }
+                    Row { Text { text: "Max Chunk Count:"; width: 155px; vertical-alignment: center; color: Palette.foreground; } LineEdit { text <=> root.lim-max-chunk-count; min-width: 140px; horizontal-stretch: 1; } }
+                    Row { Text { text: "Max Index Size:"; width: 155px; vertical-alignment: center; color: Palette.foreground; } LineEdit { text <=> root.lim-max-index-size; min-width: 140px; horizontal-stretch: 1; } }
+                    Row { Text { text: "Max Ratio (0=off):"; width: 155px; vertical-alignment: center; color: Palette.foreground; } LineEdit { text <=> root.lim-max-ratio; min-width: 140px; horizontal-stretch: 1; } }
+                    Row { Text { text: "Max KDF KiB:"; width: 155px; vertical-alignment: center; color: Palette.foreground; } LineEdit { text <=> root.lim-max-kdf-memory; min-width: 140px; horizontal-stretch: 1; } }
+                    Row { Text { text: "Max KDF Iters:"; width: 155px; vertical-alignment: center; color: Palette.foreground; } LineEdit { text <=> root.lim-max-kdf-iterations; min-width: 140px; horizontal-stretch: 1; } }
+                }
+                CheckBox { text: "Allow KDF below RFC minimum on open"; checked <=> root.lim-allow-insecure-kdf; }
+                CheckBox { text: "Auto-repair metadata via FEC on open"; checked <=> root.lim-auto-repair-metadata; }
+                Rectangle { vertical-stretch: 1; }
+                HorizontalLayout {
+                    alignment: end;
+                    spacing: 8px;
+                    Button { text: "Reset Defaults"; clicked => { root.limits-reset(); } }
+                    Button { text: "Cancel"; clicked => { root.close-modal(); } }
+                    Button { text: "Apply"; primary: true; clicked => { root.limits-save(); } }
+                }
+            }
+        }
+
+        // 6. Report / Info / About Modal
+        if root.active-modal == "report" : Rectangle {
+            width: min(680px, parent.width - 32px);
+            height: min(480px, parent.height - 32px);
+            background: Palette.background;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Palette.border;
+            clip: true;
+
+            VerticalLayout {
+                padding: 16px;
+                spacing: 10px;
+
+                Text { text: root.report-title; font-size: 17px; font-weight: 700; color: Palette.foreground; }
+                TextEdit {
+                    vertical-stretch: 1;
+                    horizontal-stretch: 1;
+                    text: root.report-text;
+                    read-only: true;
+                    wrap: TextWrap.word-wrap;
+                }
+                HorizontalLayout {
+                    alignment: end;
+                    Button { text: "Close"; primary: true; clicked => { root.close-modal(); } }
+                }
+            }
+        }
+    }
+
+    // Busy / decryption progress loader overlay
+    if root.busy && root.active-modal == "" : Rectangle {
+        background: #0f172a88;
+
+        // Absorb clicks while a background operation is running
+        TouchArea {}
+
+        Rectangle {
+            width: min(480px, parent.width - 32px);
+            height: 144px;
+            background: Palette.background;
+            border-radius: 8px;
+            border-width: 1px;
+            border-color: Palette.border;
+            clip: true;
+
+            VerticalLayout {
+                padding: 18px;
+                spacing: 10px;
+                alignment: center;
+
+                Text {
+                    text: root.progress-stage != "" ? root.progress-stage : "Working...";
+                    font-size: 16px;
+                    font-weight: 700;
+                    color: Palette.foreground;
+                    overflow: elide;
+                }
+
+                ProgressIndicator {
+                    height: 6px;
+                    indeterminate: root.progress-indeterminate;
+                    progress: root.progress-value;
+                }
+
+                HorizontalLayout {
+                    spacing: 12px;
+                    Text {
+                        text: root.progress-detail;
+                        color: Palette.foreground;
+                        horizontal-stretch: 1;
+                        overflow: elide;
+                    }
+                    Text {
+                        text: root.progress-indeterminate ? "Working..." : Math.round(root.progress-value * 100) + "%";
+                        color: Palette.foreground;
+                        font-weight: 600;
+                    }
+                }
+            }
+        }
+    }
+}
+

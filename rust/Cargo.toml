@@ -1,48 +1,110 @@
 [package]
 name = "g3fc"
-version = "1.1.6"
+version = "2.0.0"
 edition = "2024"
-description = "A Rust implementation of the G3FC (G3 File Container) format."
+rust-version = "1.100"
+description = "G3PIX G3FC Archiver 2.0 library and CLI implementing the G3FC v2.0 (g3fc-spec-02) container format."
 license = "GPL-2.0-or-later"
 authors = ["Lucas Guimarães - G3Pix <https://github.com/guimaraeslucas/>"]
 readme = "README.md"
 homepage = "https://g3pix.com.br/g3fc/"
 repository = "https://github.com/guimaraeslucas/g3fc/tree/main/rust"
-keywords = ["zstd", "container", "compression", "storage"]
-categories = ["command-line-utilities", "compression", "filesystem"]
+keywords = ["zstd", "archive", "encryption", "blake3", "reed-solomon"]
+categories = ["command-line-utilities", "compression", "cryptography", "filesystem"]
+
+[lib]
+name = "g3fc"
+path = "src/lib.rs"
+
+[[bin]]
+name = "g3fc"
+path = "src/bin/g3fc.rs"
+required-features = ["cli"]
+
+[[bin]]
+name = "g3fc-gui"
+path = "src/bin/g3fc-gui.rs"
+required-features = ["gui"]
+
+[features]
+default = ["cli"]
+cli = ["dep:clap", "dep:rpassword"]
+gui = ["dep:slint", "dep:slint-build", "dep:rfd"]
 
 [dependencies]
-# Core Utilities
-anyhow = "1.0.86"
-byteorder = "1.5.0"
-chrono = "0.4.38"
-walkdir = "2.5.0"
+aes-gcm = "0.10"
+argon2 = "0.5"
+blake3 = "1.8"
+cap-std = "4.0"
+chacha20poly1305 = "0.10"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+ciborium = "0.2"
+getrandom = "0.3"
+hkdf = "0.12"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_bytes = "0.11"
+serde_json = "1"
+sha2 = "0.10"
+thiserror = "2"
+uuid = { version = "1", features = ["v4"] }
+zeroize = { version = "1.9", features = ["derive"] }
+zstd = "0.13"
 
-# Command-Line Interface
-clap = { version = "4.5.4", features = ["derive"] }
+# Optional CLI frontend dependencies
+clap = { version = "4.5", features = ["derive"], optional = true }
+rpassword = { version = "7.5", optional = true }
 
-# Data Handling & Integrity
-serde = { version = "1.0.203", features = ["derive"] }
-serde_cbor = "0.11.2"
-serde_bytes = "0.11.14" # Added for correct byte string serialization
-serde_json = "1.0"
-regex = "1.9"
-crc32fast = "1.4.2"
-uuid = { version = "1.8.0", features = ["v4"] }
+# Optional Slint desktop GUI dependencies
+rfd = { version = "0.15", optional = true }
+slint = { version = "=1.16.0", features = ["unstable-winit-030"], optional = true }
 
-# Compression
-zstd = "0.13.1"
+[build-dependencies]
+slint-build = { version = "=1.16.0", optional = true }
 
-# Cryptography
-aes = "0.8.4"
-aes-gcm = "0.10.3"
-cipher = "0.4.4"
-ctr = "0.9.2"
-ghash = "0.5.1"
-pbkdf2 = "0.12.2"
-sha2 = "0.10.8"
-rand = "0.8.5"
-subtle = "2.6.1"
+[dev-dependencies]
+tempfile = "3"
 
-# Forward Error Correction
-reed-solomon-erasure = "5.0.3"
+# Optimize cryptographic and compression crates in dev builds so Argon2id,
+# AEAD, BLAKE3, and Zstandard run at realistic speeds during debug runs.
+[profile.dev.package.aes]
+opt-level = 3
+
+[profile.dev.package.aes-gcm]
+opt-level = 3
+
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3
+
+[profile.dev.package.blake3]
+opt-level = 3
+
+[profile.dev.package.chacha20]
+opt-level = 3
+
+[profile.dev.package.chacha20poly1305]
+opt-level = 3
+
+[profile.dev.package.ghash]
+opt-level = 3
+
+[profile.dev.package.poly1305]
+opt-level = 3
+
+[profile.dev.package.polyval]
+opt-level = 3
+
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.zstd]
+opt-level = 3
+
+[profile.dev.package.zstd-safe]
+opt-level = 3
+
+[profile.dev.package.zstd-sys]
+opt-level = 3
